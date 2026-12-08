@@ -1,0 +1,285 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Shared hardened primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function hasValidParentUser(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId)) &&
+        get(/databases/$(database)/documents/users/$(userId)).data.ownerUid == request.auth.uid;
+    }
+
+    // Validation Blueprints (matched verbatim to firebase-blueprint.json)
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['ownerUid', 'createdAt', 'updatedAt']) &&
+        data.keys().hasOnly(['ownerUid', 'createdAt', 'updatedAt']) &&
+        data.ownerUid is string &&
+        data.ownerUid.size() >= 1 &&
+        data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerUid == request.auth.uid &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidUserSettings(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'multimodalAgentMd',
+          'refinementAgentMd',
+          'selectedFontId',
+          'customFontName',
+          'youtubeApiKey',
+          'multimodalBaseUrl',
+          'multimodalApiKey',
+          'multimodalModel',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid',
+          'multimodalAgentMd',
+          'refinementAgentMd',
+          'selectedFontId',
+          'customFontName',
+          'youtubeApiKey',
+          'multimodalBaseUrl',
+          'multimodalApiKey',
+          'multimodalModel',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerUid is string &&
+        data.ownerUid.size() >= 1 &&
+        data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerUid == request.auth.uid &&
+        data.multimodalAgentMd is string &&
+        data.multimodalAgentMd.size() <= 400000 &&
+        data.refinementAgentMd is string &&
+        data.refinementAgentMd.size() <= 400000 &&
+        data.selectedFontId is string &&
+        data.selectedFontId.size() >= 1 &&
+        data.selectedFontId.size() <= 64 &&
+        data.selectedFontId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.customFontName is string &&
+        data.customFontName.size() <= 120 &&
+        data.youtubeApiKey is string &&
+        data.youtubeApiKey.size() <= 256 &&
+        data.multimodalBaseUrl is string &&
+        data.multimodalBaseUrl.size() <= 500 &&
+        data.multimodalApiKey is string &&
+        data.multimodalApiKey.size() <= 500 &&
+        data.multimodalModel is string &&
+        data.multimodalModel.size() <= 200 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidStudyNote(data) {
+      return data.keys().hasAll([
+          'ownerUid',
+          'title',
+          'videoId',
+          'videoUrl',
+          'channelTitle',
+          'durationFormatted',
+          'contentMarkdown',
+          'batchCount',
+          'totalFrames',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerUid',
+          'title',
+          'videoId',
+          'videoUrl',
+          'channelTitle',
+          'durationFormatted',
+          'contentMarkdown',
+          'batchCount',
+          'totalFrames',
+          'createdAt',
+          'updatedAt'
+        ]) &&
+        data.ownerUid is string &&
+        data.ownerUid.size() >= 1 &&
+        data.ownerUid.size() <= 128 &&
+        data.ownerUid.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.ownerUid == request.auth.uid &&
+        data.title is string &&
+        data.title.size() >= 1 &&
+        data.title.size() <= 300 &&
+        data.videoId is string &&
+        data.videoId.size() >= 1 &&
+        data.videoId.size() <= 32 &&
+        data.videoId.matches('^[a-zA-Z0-9_\\-]+$') &&
+        data.videoUrl is string &&
+        data.videoUrl.size() >= 1 &&
+        data.videoUrl.size() <= 500 &&
+        data.channelTitle is string &&
+        data.channelTitle.size() <= 200 &&
+        data.durationFormatted is string &&
+        data.durationFormatted.size() <= 32 &&
+        data.contentMarkdown is string &&
+        data.contentMarkdown.size() >= 1 &&
+        data.contentMarkdown.size() <= 750000 &&
+        data.batchCount is number &&
+        data.batchCount >= 0 &&
+        data.totalFrames is number &&
+        data.totalFrames >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    // Master Gate Root User Document
+    match /users/{userId} {
+      allow get: if isVerifiedUser() &&
+        isValidId(userId) &&
+        userId == request.auth.uid;
+
+      allow create: if isVerifiedUser() &&
+        isValidId(userId) &&
+        userId == request.auth.uid &&
+        isValidUserProfile(incoming()) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+
+      allow update: if isVerifiedUser() &&
+        isValidId(userId) &&
+        userId == request.auth.uid &&
+        isValidUserProfile(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['updatedAt']);
+
+      allow delete: if false;
+
+      // User Settings Subcollection (config: agent.md files & typography)
+      match /settings/{settingId} {
+        allow get: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(settingId) &&
+          userId == request.auth.uid &&
+          hasValidParentUser(userId);
+
+        allow list: if isVerifiedUser() &&
+          userId == request.auth.uid &&
+          resource.data.ownerUid == request.auth.uid;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(settingId) &&
+          settingId == 'config' &&
+          userId == request.auth.uid &&
+          isValidUserSettings(incoming()) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasValidParentUser(userId);
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(settingId) &&
+          settingId == 'config' &&
+          userId == request.auth.uid &&
+          isValidUserSettings(incoming()) &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'multimodalAgentMd',
+            'refinementAgentMd',
+            'selectedFontId',
+            'customFontName',
+            'youtubeApiKey',
+            'multimodalBaseUrl',
+            'multimodalApiKey',
+            'multimodalModel',
+            'updatedAt'
+          ]) &&
+          hasValidParentUser(userId);
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(settingId) &&
+          userId == request.auth.uid &&
+          hasValidParentUser(userId);
+      }
+
+      // User Notes Library Subcollection
+      match /notes/{noteId} {
+        allow get: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(noteId) &&
+          userId == request.auth.uid &&
+          hasValidParentUser(userId);
+
+        allow list: if isVerifiedUser() &&
+          userId == request.auth.uid &&
+          resource.data.ownerUid == request.auth.uid;
+
+        allow create: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(noteId) &&
+          userId == request.auth.uid &&
+          isValidStudyNote(incoming()) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          hasValidParentUser(userId);
+
+        allow update: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(noteId) &&
+          userId == request.auth.uid &&
+          isValidStudyNote(incoming()) &&
+          incoming().ownerUid == existing().ownerUid &&
+          incoming().videoId == existing().videoId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'title',
+            'videoUrl',
+            'channelTitle',
+            'durationFormatted',
+            'contentMarkdown',
+            'batchCount',
+            'totalFrames',
+            'updatedAt'
+          ]) &&
+          hasValidParentUser(userId);
+
+        allow delete: if isVerifiedUser() &&
+          isValidId(userId) &&
+          isValidId(noteId) &&
+          userId == request.auth.uid &&
+          hasValidParentUser(userId);
+      }
+    }
+  }
+}

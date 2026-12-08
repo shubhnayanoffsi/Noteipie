@@ -1,0 +1,211 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Minimal root owner gate document for a signed-in user (no PII stored).",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user root document was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when user root document was last updated."
+        }
+      },
+      "required": ["ownerUid", "createdAt", "updatedAt"]
+    },
+    "UserSettings": {
+      "title": "UserSettings",
+      "description": "User-authored agent.md instructions for both AI stages and note typography settings.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the settings owner."
+        },
+        "multimodalAgentMd": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400000,
+          "description": "Instructions sent with every 8-frame + 2-minute multimodal batch API call."
+        },
+        "refinementAgentMd": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 400000,
+          "description": "Instructions sent once with all combined batch results to the final note refinement model."
+        },
+        "selectedFontId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Identifier of the selected built-in or custom note font."
+        },
+        "customFontName": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 120,
+          "description": "Display name of an uploaded custom font stored in browser IndexedDB."
+        },
+        "youtubeApiKey": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 256,
+          "description": "Optional user-provided YouTube Data API v3 key."
+        },
+        "multimodalBaseUrl": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "Custom OpenAI-compatible Base URL for the multimodal (image + text) batch model."
+        },
+        "multimodalApiKey": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 500,
+          "description": "API key for the custom multimodal (image + text) batch endpoint."
+        },
+        "multimodalModel": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200,
+          "description": "Model identifier for the custom multimodal (image + text) batch endpoint."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of initial creation."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last update."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "multimodalAgentMd",
+        "refinementAgentMd",
+        "selectedFontId",
+        "customFontName",
+        "youtubeApiKey",
+        "multimodalBaseUrl",
+        "multimodalApiKey",
+        "multimodalModel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "StudyNote": {
+      "title": "StudyNote",
+      "description": "Refined printable study note generated from a YouTube video.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the note owner."
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 300,
+          "description": "Video or note title."
+        },
+        "videoId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "YouTube video identifier."
+        },
+        "videoUrl": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500,
+          "description": "Source YouTube video URL."
+        },
+        "channelTitle": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 200,
+          "description": "YouTube channel name."
+        },
+        "durationFormatted": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 32,
+          "description": "Formatted duration string (e.g., 03:34)."
+        },
+        "contentMarkdown": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 750000,
+          "description": "Final refined note content in Markdown format."
+        },
+        "batchCount": {
+          "type": "number",
+          "description": "Number of 8-frame / 2-minute multimodal batches processed."
+        },
+        "totalFrames": {
+          "type": "number",
+          "description": "Total number of 15-second frames extracted before cleanup."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when note was saved."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when note was last updated."
+        }
+      },
+      "required": [
+        "ownerUid",
+        "title",
+        "videoId",
+        "videoUrl",
+        "channelTitle",
+        "durationFormatted",
+        "contentMarkdown",
+        "batchCount",
+        "totalFrames",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Root owner document acting as Master Gate for per-user settings and notes subcollections."
+    },
+    "/users/{userId}/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/UserSettings" },
+      "description": "Per-user settings document (config) storing multimodal-agent.md, refinement-agent.md, and font selection."
+    },
+    "/users/{userId}/notes/{noteId}": {
+      "schema": { "$ref": "#/entities/StudyNote" },
+      "description": "Per-user saved study notes library."
+    }
+  }
+}

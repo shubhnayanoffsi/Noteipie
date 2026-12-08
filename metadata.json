@@ -1,0 +1,6 @@
+{
+  "name": "Media & YouTube Processing Pipeline",
+  "description": "YouTube Data API and file ingestion pipeline with live processing stages and timestamped transcripts.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
