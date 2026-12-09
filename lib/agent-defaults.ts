@@ -1,5 +1,3 @@
-// --- START OF FILE lib/agent-defaults.ts ---
-
 export const DEFAULT_MULTIMODAL_AGENT_MD = `# Universal Multimodal Batch Extraction Agent (8 Frames + 2-Minute Transcript)
 
 You are an elite, multi-disciplinary academic note-taker and technical transcriber. You are processing one 2-minute segment of a lecture or tutorial consisting of up to 8 sequential video frames (captured every 15 seconds) paired with the aligned 2-minute timestamped transcript.
@@ -180,5 +178,3 @@ Your mission is to compile and format these batches into a **complete, exhaustiv
 > - **Correct Answer**: **(B)**
 > - **Detailed Solution**: [Complete step-by-step reasoning]
 `;
-
-// --- END OF FILE lib/agent-defaults.ts ---

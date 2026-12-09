@@ -32,6 +32,21 @@ export async function POST(req: NextRequest) {
     const refinementAgentMd =
       typeof body.refinementAgentMd === 'string' ? body.refinementAgentMd : null;
 
+    const multimodalBaseUrl =
+      typeof body.multimodalBaseUrl === 'string' ? body.multimodalBaseUrl.trim() : '';
+    const multimodalApiKey =
+      typeof body.multimodalApiKey === 'string' ? body.multimodalApiKey.trim() : '';
+    const multimodalModel =
+      typeof body.multimodalModel === 'string' ? body.multimodalModel.trim() : '';
+
+    const customMultimodalConfig = multimodalBaseUrl
+      ? {
+          baseUrl: multimodalBaseUrl,
+          apiKey: multimodalApiKey,
+          model: multimodalModel,
+        }
+      : null;
+
     const waitForCompletion = req.nextUrl.searchParams.get('sync') === 'true';
 
     const job = await startYouTubeNoteJob({
@@ -39,7 +54,7 @@ export async function POST(req: NextRequest) {
       apiKey,
       multimodalAgentMd,
       refinementAgentMd,
-      customMultimodalConfig: null,
+      customMultimodalConfig,
       waitForCompletion,
     });
 

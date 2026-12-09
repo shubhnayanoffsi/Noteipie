@@ -14,7 +14,9 @@ const BLOCKED_METADATA_HOSTS = new Set([
 
 export function validateAndNormalizeBaseUrl(rawUrl: string): {
   chatCompletionsUrl: string;
+  fallbackChatCompletionsUrl: string | null;
   modelsUrl: string;
+  fallbackModelsUrl: string | null;
   originHost: string;
 } {
   const trimmed = rawUrl.trim();
@@ -41,7 +43,9 @@ export function validateAndNormalizeBaseUrl(rawUrl: string): {
   const cleanHref = parsed.toString().replace(/\/+$/, '');
 
   let chatCompletionsUrl: string;
+  let fallbackChatCompletionsUrl: string | null = null;
   let modelsUrl: string;
+  let fallbackModelsUrl: string | null = null;
 
   if (/\/chat\/completions$/i.test(cleanHref)) {
     chatCompletionsUrl = cleanHref;
@@ -49,11 +53,17 @@ export function validateAndNormalizeBaseUrl(rawUrl: string): {
   } else {
     chatCompletionsUrl = `${cleanHref}/chat/completions`;
     modelsUrl = `${cleanHref}/models`;
+    if (!/\/v1$/i.test(cleanHref)) {
+      fallbackChatCompletionsUrl = `${cleanHref}/v1/chat/completions`;
+      fallbackModelsUrl = `${cleanHref}/v1/models`;
+    }
   }
 
   return {
     chatCompletionsUrl,
+    fallbackChatCompletionsUrl,
     modelsUrl,
+    fallbackModelsUrl,
     originHost: parsed.host,
   };
 }
@@ -61,12 +71,54 @@ export function validateAndNormalizeBaseUrl(rawUrl: string): {
 function buildAuthHeaders(apiKey: string): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'Accept': 'application/json',
+    'ngrok-skip-browser-warning': 'true',
   };
   const cleanedKey = apiKey.trim();
   if (cleanedKey) {
     headers['Authorization'] = `Bearer ${cleanedKey}`;
   }
   return headers;
+}
+
+function isHtmlPayload(rawText: string): boolean {
+  const trimmed = rawText.trim().toLowerCase();
+  return (
+    trimmed.startsWith('<!doctype') ||
+    trimmed.startsWith('<html') ||
+    trimmed.startsWith('<head') ||
+    trimmed.startsWith('<body')
+  );
+}
+
+async function readJsonPayload(res: Response): Promise<{
+  isJson: boolean;
+  isHtml: boolean;
+  data: Record<string, unknown> | null;
+  rawText: string;
+}> {
+  const rawText = await res.text().catch(() => '');
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    return { isJson: false, isHtml: false, data: null, rawText: '' };
+  }
+  if (isHtmlPayload(trimmed)) {
+    return { isJson: false, isHtml: true, data: null, rawText: trimmed };
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === 'object') {
+      return {
+        isJson: true,
+        isHtml: false,
+        data: parsed as Record<string, unknown>,
+        rawText: trimmed,
+      };
+    }
+    return { isJson: false, isHtml: false, data: null, rawText: trimmed };
+  } catch {
+    return { isJson: false, isHtml: isHtmlPayload(trimmed), data: null, rawText: trimmed };
+  }
 }
 
 function isLocalHostname(host: string): boolean {
@@ -90,6 +142,9 @@ function formatConnectionError(err: unknown, originHost: string): string {
   ) {
     return `Could not reach ${originHost} from this server. If this app is running in the cloud preview, expose your local model with an HTTPS tunnel (such as Cloudflare Tunnel or ngrok) or run the app locally on the same machine.`;
   }
+  if (raw.toLowerCase().includes('unexpected token') && raw.toLowerCase().includes('<!doctype')) {
+    return `Endpoint at ${originHost} returned an HTML webpage instead of a JSON API response. Check that your Base URL points to an OpenAI-compatible API path (e.g. ending in /v1).`;
+  }
   return raw;
 }
 
@@ -100,117 +155,163 @@ export async function verifyCustomMultimodalEndpoint(
   message: string;
   detectedModels?: string[];
 }> {
-  const { chatCompletionsUrl, modelsUrl, originHost } = validateAndNormalizeBaseUrl(config.baseUrl);
+  const {
+    chatCompletionsUrl,
+    fallbackChatCompletionsUrl,
+    modelsUrl,
+    fallbackModelsUrl,
+    originHost,
+  } = validateAndNormalizeBaseUrl(config.baseUrl);
   const headers = buildAuthHeaders(config.apiKey);
 
-  // 1) Try standard OpenAI-compatible GET /models first
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 10000);
-    const res = await fetch(modelsUrl, {
-      method: 'GET',
-      headers,
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
+  const modelUrlsToTry = fallbackModelsUrl ? [modelsUrl, fallbackModelsUrl] : [modelsUrl];
+  let sawHtmlOnModels = false;
 
-    if (res.ok) {
-      const data = await res.json().catch(() => null);
-      const list: unknown[] = Array.isArray(data?.data)
-        ? data.data
-        : Array.isArray(data?.models)
-        ? data.models
-        : [];
-      const modelIds = list
-        .map((m) => {
-          if (typeof m === 'string') return m;
-          if (m && typeof m === 'object') {
-            const obj = m as Record<string, unknown>;
-            if (typeof obj.id === 'string') return obj.id;
-            if (typeof obj.name === 'string') return obj.name;
-          }
-          return '';
-        })
-        .filter(Boolean)
-        .slice(0, 12);
+  // 1) Try standard OpenAI-compatible GET /models (and /v1/models fallback) first
+  for (const candidateModelsUrl of modelUrlsToTry) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      const res = await fetch(candidateModelsUrl, {
+        method: 'GET',
+        headers,
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
 
-      const configuredModel = config.model.trim();
-      const summary = configuredModel
-        ? `Connected to ${originHost} (model: ${configuredModel}).`
-        : modelIds.length > 0
-        ? `Connected to ${originHost}. Found ${modelIds.length} model(s), e.g. ${modelIds[0]}.`
-        : `Connected to ${originHost}.`;
+      if (res.status === 401 || res.status === 403) {
+        return {
+          verified: false,
+          message: `Authentication failed (${res.status}) at ${originHost}. Please check your Multimodal API Key.`,
+        };
+      }
 
-      return {
-        verified: true,
-        message: summary,
-        detectedModels: modelIds,
-      };
-    }
+      if (res.ok) {
+        const parsed = await readJsonPayload(res);
+        if (parsed.isHtml) {
+          sawHtmlOnModels = true;
+          continue;
+        }
+        if (!parsed.isJson || !parsed.data) {
+          continue;
+        }
 
-    if (res.status === 401 || res.status === 403) {
+        const data = parsed.data;
+        const list: unknown[] = Array.isArray(data.data)
+          ? data.data
+          : Array.isArray(data.models)
+          ? data.models
+          : [];
+        const modelIds = list
+          .map((m) => {
+            if (typeof m === 'string') return m;
+            if (m && typeof m === 'object') {
+              const obj = m as Record<string, unknown>;
+              if (typeof obj.id === 'string') return obj.id;
+              if (typeof obj.name === 'string') return obj.name;
+            }
+            return '';
+          })
+          .filter(Boolean)
+          .slice(0, 12);
+
+        const configuredModel = config.model.trim();
+        const summary = configuredModel
+          ? `Connected to ${originHost} (model: ${configuredModel}).`
+          : modelIds.length > 0
+          ? `Connected to ${originHost}. Found ${modelIds.length} model(s), e.g. ${modelIds[0]}.`
+          : `Connected to ${originHost}.`;
+
+        return {
+          verified: true,
+          message: summary,
+          detectedModels: modelIds,
+        };
+      }
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('AbortError') || msg.includes('aborted')) {
+        return {
+          verified: false,
+          message: `Timed out connecting to ${originHost}. Check that your endpoint is running and reachable.`,
+        };
+      }
       return {
         verified: false,
-        message: `Authentication failed (${res.status}) at ${originHost}. Please check your Multimodal API Key.`,
+        message: formatConnectionError(err, originHost),
       };
     }
-  } catch (err: unknown) {
-    // If network unreachable, report immediately
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('AbortError') || msg.includes('aborted')) {
-      return {
-        verified: false,
-        message: `Timed out connecting to ${originHost}. Check that your endpoint is running and reachable.`,
-      };
-    }
-    return {
-      verified: false,
-      message: formatConnectionError(err, originHost),
-    };
   }
 
-  // 2) Fallback: lightweight POST /chat/completions ping if /models returned 404/405
+  // 2) Fallback: lightweight POST /chat/completions ping if /models returned 404/405/HTML
   const modelToTest = config.model.trim();
   if (!modelToTest) {
     return {
       verified: false,
-      message: `${originHost} responded without a /models listing. Please enter a Model Name to verify /chat/completions.`,
+      message: sawHtmlOnModels
+        ? `${originHost} returned an HTML webpage instead of a JSON /models list. Ensure your Base URL ends with /v1 and enter a Model Name.`
+        : `${originHost} responded without a /models listing. Please enter a Model Name to verify /chat/completions.`,
     };
   }
 
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 15000);
-    const res = await fetch(chatCompletionsUrl, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        model: modelToTest,
-        messages: [{ role: 'user', content: 'Reply OK' }],
-        max_tokens: 8,
-      }),
-      signal: controller.signal,
-    });
-    clearTimeout(timer);
+  const chatUrlsToTry = fallbackChatCompletionsUrl
+    ? [chatCompletionsUrl, fallbackChatCompletionsUrl]
+    : [chatCompletionsUrl];
 
-    if (res.ok) {
+  let lastStatus = 0;
+  let lastSnippet = '';
+  let sawHtmlOnChat = false;
+
+  for (const candidateChatUrl of chatUrlsToTry) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 15000);
+      const res = await fetch(candidateChatUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({
+          model: modelToTest,
+          messages: [{ role: 'user', content: 'Reply OK' }],
+          max_tokens: 8,
+        }),
+        signal: controller.signal,
+      });
+      clearTimeout(timer);
+
+      const parsed = await readJsonPayload(res);
+      if (res.ok && parsed.isJson) {
+        return {
+          verified: true,
+          message: `Connected & verified ${modelToTest} at ${originHost}.`,
+        };
+      }
+
+      if (parsed.isHtml) {
+        sawHtmlOnChat = true;
+        continue;
+      }
+
+      lastStatus = res.status;
+      lastSnippet = parsed.rawText.slice(0, 180) || res.statusText;
+    } catch (err: unknown) {
       return {
-        verified: true,
-        message: `Connected & verified ${modelToTest} at ${originHost}.`,
+        verified: false,
+        message: formatConnectionError(err, originHost),
       };
     }
+  }
 
-    const errText = await res.text().catch(() => '');
+  if (sawHtmlOnChat || sawHtmlOnModels) {
     return {
       verified: false,
-      message: `Endpoint returned HTTP ${res.status}: ${errText.slice(0, 180) || res.statusText}`,
-    };
-  } catch (err: unknown) {
-    return {
-      verified: false,
-      message: formatConnectionError(err, originHost),
+      message: `Endpoint at ${originHost} returned an HTML page (<!doctype html>) instead of JSON. Check that your Base URL points to an OpenAI-compatible API server (e.g. ending in /v1).`,
     };
   }
+
+  return {
+    verified: false,
+    message: `Endpoint returned HTTP ${lastStatus || 404}: ${lastSnippet || 'Not Found'}`,
+  };
 }
 
 export async function runCustomMultimodalBatchCall(params: {
@@ -228,7 +329,8 @@ export async function runCustomMultimodalBatchCall(params: {
   alignedTranscript: string;
   multimodalAgentMd: string;
 }): Promise<string> {
-  const { chatCompletionsUrl, originHost } = validateAndNormalizeBaseUrl(params.config.baseUrl);
+  const { chatCompletionsUrl, fallbackChatCompletionsUrl, originHost } =
+    validateAndNormalizeBaseUrl(params.config.baseUrl);
   const modelName = params.config.model.trim();
   if (!modelName) {
     throw new Error(
@@ -272,13 +374,14 @@ export async function runCustomMultimodalBatchCall(params: {
 
   const maxAttempts = 4;
   let lastErr: unknown;
+  let activeChatUrl = chatCompletionsUrl;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 180000);
 
-      const res = await fetch(chatCompletionsUrl, {
+      const res = await fetch(activeChatUrl, {
         method: 'POST',
         headers,
         body: JSON.stringify({
@@ -292,22 +395,53 @@ export async function runCustomMultimodalBatchCall(params: {
       });
       clearTimeout(timer);
 
+      const parsed = await readJsonPayload(res);
+
+      // If user omitted /v1 and the base path returned 404 or an HTML SPA fallback page, automatically switch to /v1/chat/completions
+      if (
+        (parsed.isHtml || res.status === 404 || res.status === 405) &&
+        fallbackChatCompletionsUrl &&
+        activeChatUrl !== fallbackChatCompletionsUrl
+      ) {
+        activeChatUrl = fallbackChatCompletionsUrl;
+        attempt -= 1;
+        continue;
+      }
+
       if (!res.ok) {
-        const errBody = await res.text().catch(() => '');
-        const isRetryable = res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
+        const isRetryable =
+          res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504;
         if (isRetryable && attempt < maxAttempts) {
           await new Promise((r) => setTimeout(r, 3000 * attempt));
           continue;
         }
+        if (parsed.isHtml) {
+          throw new Error(
+            `Custom Multimodal API (${originHost}) returned an HTML error page (HTTP ${res.status}) on batch ${
+              params.batchIndex + 1
+            }. Check that your Base URL points to an OpenAI-compatible API endpoint (e.g. ending in /v1).`
+          );
+        }
+        const errMsg =
+          typeof (parsed.data?.error as { message?: unknown } | undefined)?.message === 'string'
+            ? String((parsed.data?.error as { message?: unknown }).message)
+            : parsed.rawText.slice(0, 260) || res.statusText;
         throw new Error(
           `Custom Multimodal API (${originHost}) returned HTTP ${res.status} on batch ${
             params.batchIndex + 1
-          }: ${errBody.slice(0, 260) || res.statusText}`
+          }: ${errMsg}`
         );
       }
 
-      const data = await res.json();
-      const rawContent = data?.choices?.[0]?.message?.content;
+      if (parsed.isHtml || !parsed.isJson || !parsed.data) {
+        throw new Error(
+          `Custom Multimodal API (${activeChatUrl}) returned an HTML webpage instead of a JSON API response. Verify your Base URL in Settings > APIs (or clear it to use the built-in Gemini pipeline).`
+        );
+      }
+
+      const choices = Array.isArray(parsed.data.choices) ? parsed.data.choices : [];
+      const firstChoice = choices[0] as { message?: { content?: unknown } } | undefined;
+      const rawContent = firstChoice?.message?.content;
 
       let text = '';
       if (typeof rawContent === 'string') {
@@ -334,7 +468,10 @@ export async function runCustomMultimodalBatchCall(params: {
     } catch (err: unknown) {
       lastErr = err;
       const msg = err instanceof Error ? err.message : String(err);
-      if (attempt < maxAttempts && (msg.includes('429') || msg.includes('503') || msg.includes('502'))) {
+      if (
+        attempt < maxAttempts &&
+        (msg.includes('429') || msg.includes('503') || msg.includes('502') || msg.includes('504'))
+      ) {
         await new Promise((r) => setTimeout(r, 3000 * attempt));
         continue;
       }

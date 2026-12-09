@@ -17,6 +17,7 @@ import {
   collection,
   query,
   where,
+  orderBy,
   limit,
   getDocs,
   serverTimestamp,
@@ -282,12 +283,23 @@ export async function listUserNotes(uid: string): Promise<StudyNoteRecord[]> {
   await ensureUserRootDocument(uid);
   const path = `users/${uid}/notes`;
   try {
-    const q = query(
-      collection(db, 'users', uid, 'notes'),
-      where('ownerUid', '==', uid),
-      limit(50)
-    );
-    const snap = await getDocs(q);
+    let snap;
+    try {
+      const orderedQuery = query(
+        collection(db, 'users', uid, 'notes'),
+        where('ownerUid', '==', uid),
+        orderBy('createdAt', 'desc'),
+        limit(50)
+      );
+      snap = await getDocs(orderedQuery);
+    } catch {
+      const fallbackQuery = query(
+        collection(db, 'users', uid, 'notes'),
+        where('ownerUid', '==', uid),
+        limit(50)
+      );
+      snap = await getDocs(fallbackQuery);
+    }
     return snap.docs
       .map((d) => {
         const data = d.data();
@@ -310,6 +322,40 @@ export async function listUserNotes(uid: string): Promise<StudyNoteRecord[]> {
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, path);
   }
+}
+
+function truncateMarkdownSafely(rawMarkdown: string, maxChars: number): string {
+  const cleaned = (rawMarkdown.trim() || '# Notes').replace(
+    /\[\[frame:(\d{1,2}:\d{2}(?::\d{2})?)\]\]/gi,
+    '*(Frame at $1)*'
+  );
+  if (cleaned.length <= maxChars) {
+    return cleaned;
+  }
+
+  // If over limit, first replace inline base64 data images from the end until under maxChars
+  const base64ImgRegex = /!\[([^\]]*)\]\(data:image\/[^)]+\)/g;
+  const imgMatches = [...cleaned.matchAll(base64ImgRegex)];
+  let working = cleaned;
+  for (let i = imgMatches.length - 1; i >= 0 && working.length > maxChars; i--) {
+    const m = imgMatches[i];
+    working =
+      working.slice(0, m.index!) +
+      `*(${m[1] || 'Embedded Frame'})*` +
+      working.slice(m.index! + m[0].length);
+  }
+
+  if (working.length <= maxChars) {
+    return working;
+  }
+
+  let sliced = working.slice(0, maxChars);
+  // Ensure we never cut inside an open ![...](data:... tag
+  const lastImgOpen = sliced.lastIndexOf('![');
+  if (lastImgOpen !== -1 && sliced.indexOf(')', lastImgOpen) === -1) {
+    sliced = sliced.slice(0, lastImgOpen).trimEnd();
+  }
+  return sliced || '# Notes';
 }
 
 export async function saveUserNote(
@@ -342,7 +388,7 @@ export async function saveUserNote(
     ).slice(0, 500),
     channelTitle: (note.channelTitle || '').slice(0, 200),
     durationFormatted: (note.durationFormatted || '').slice(0, 32),
-    contentMarkdown: (note.contentMarkdown.trim() || '# Notes').slice(0, 750000),
+    contentMarkdown: truncateMarkdownSafely(note.contentMarkdown, 750000),
     batchCount: Math.max(0, Math.floor(note.batchCount || 0)),
     totalFrames: Math.max(0, Math.floor(note.totalFrames || 0)),
   };

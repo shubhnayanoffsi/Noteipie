@@ -146,14 +146,85 @@ function AgentPromptPanel({
 
     setIsParsingFile(true);
     try {
-      const formData = new FormData();
-      formData.append('file', file);
+      const CHUNK_LIMIT = 2 * 1024 * 1024;
+      let res: Response;
 
-      const res = await fetch('/api/agent-file/parse', {
-        method: 'POST',
-        body: formData,
-      });
-      const data = await res.json();
+      if (file.size > CHUNK_LIMIT) {
+        const totalChunks = Math.max(1, Math.ceil(file.size / CHUNK_LIMIT));
+        const initRes = await fetch('/api/upload/init', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            fileName: file.name,
+            fileSize: file.size,
+            mimeType: file.type || 'application/octet-stream',
+            totalChunks,
+          }),
+        });
+        const initText = await initRes.text().catch(() => '');
+        let initData: { success?: boolean; uploadId?: string; error?: string } = {};
+        try {
+          initData = JSON.parse(initText);
+        } catch {
+          throw new Error(`Failed to initialize file upload (HTTP ${initRes.status}).`);
+        }
+        if (!initRes.ok || !initData.success || !initData.uploadId) {
+          throw new Error(initData.error || 'Failed to initialize file upload.');
+        }
+
+        const uploadId = initData.uploadId;
+        for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+          const start = chunkIndex * CHUNK_LIMIT;
+          const end = Math.min(file.size, start + CHUNK_LIMIT);
+          const chunkBlob = file.slice(start, end);
+          const chunkRes = await fetch('/api/upload/chunk', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'x-upload-id': uploadId,
+              'x-chunk-index': String(chunkIndex),
+              'x-total-chunks': String(totalChunks),
+            },
+            body: chunkBlob,
+          });
+          const chunkText = await chunkRes.text().catch(() => '');
+          let chunkData: { success?: boolean; error?: string } = {};
+          try {
+            chunkData = JSON.parse(chunkText);
+          } catch {
+            throw new Error(`Upload chunk ${chunkIndex + 1}/${totalChunks} failed (HTTP ${chunkRes.status}).`);
+          }
+          if (!chunkRes.ok || !chunkData.success) {
+            throw new Error(chunkData.error || `Failed uploading chunk ${chunkIndex + 1}/${totalChunks}.`);
+          }
+        }
+
+        res = await fetch('/api/agent-file/parse', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ uploadId }),
+        });
+      } else {
+        const formData = new FormData();
+        formData.append('file', file);
+
+        res = await fetch('/api/agent-file/parse', {
+          method: 'POST',
+          body: formData,
+        });
+      }
+
+      const rawText = await res.text().catch(() => '');
+      let data: { success?: boolean; content?: string; error?: string } = {};
+      try {
+        data = JSON.parse(rawText);
+      } catch {
+        throw new Error(
+          res.status === 413
+            ? `File "${file.name}" exceeded the server request size limit.`
+            : `Could not parse server response for ${file.name} (HTTP ${res.status}).`
+        );
+      }
 
       if (!res.ok || !data.success || typeof data.content !== 'string') {
         throw new Error(
@@ -418,7 +489,12 @@ async function fetchVerificationState(keyToTest: string): Promise<YouTubeKeyVeri
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ apiKey: keyToTest }),
     });
-    const data = await res.json();
+    const rawText = await res.text().catch(() => '');
+    const data = JSON.parse(rawText) as {
+      verified?: boolean;
+      source?: string;
+      message?: string;
+    };
     if (data.verified) {
       return {
         status: data.source === 'server_env' ? 'server_env' : 'verified',
@@ -465,6 +541,24 @@ function SettingsDrawerContent({
 
   const [multimodalDraft, setMultimodalDraft] = useState(settings.multimodalAgentMd);
   const [refinementDraft, setRefinementDraft] = useState(settings.refinementAgentMd);
+  const [multimodalBaseUrlDraft, setMultimodalBaseUrlDraft] = useState(
+    settings.multimodalBaseUrl || ''
+  );
+  const [multimodalApiKeyDraft, setMultimodalApiKeyDraft] = useState(
+    settings.multimodalApiKey || ''
+  );
+  const [multimodalModelDraft, setMultimodalModelDraft] = useState(
+    settings.multimodalModel || ''
+  );
+  const [multimodalVerifyState, setMultimodalVerifyState] = useState<{
+    status: 'idle' | 'checking' | 'verified' | 'invalid';
+    message: string;
+  }>({
+    status: 'idle',
+    message: settings.multimodalBaseUrl
+      ? `Configured custom endpoint: ${settings.multimodalBaseUrl}`
+      : 'Leave blank to use the built-in server Gemini pipeline.',
+  });
   const [savingSettings, setSavingSettings] = useState(false);
   const [savedFlag, setSavedFlag] = useState<string | null>(null);
   const [savedMessage, setSavedMessage] = useState<string | null>(null);
@@ -549,6 +643,66 @@ function SettingsDrawerContent({
       copiedKeyTimerRef.current = setTimeout(() => setCopiedKey(false), 1500);
     } catch {
       setSaveError('Clipboard access is blocked here.');
+    }
+  };
+
+  const handleSaveAndVerifyCustomMultimodal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanedBaseUrl = multimodalBaseUrlDraft.trim();
+    const cleanedApiKey = multimodalApiKeyDraft.trim();
+    const cleanedModel = multimodalModelDraft.trim();
+
+    const savedOk = await handlePersistSettings(
+      {
+        multimodalBaseUrl: cleanedBaseUrl,
+        multimodalApiKey: cleanedApiKey,
+        multimodalModel: cleanedModel,
+      },
+      'custom-multimodal'
+    );
+    if (!savedOk) return;
+
+    if (!cleanedBaseUrl) {
+      setMultimodalVerifyState({
+        status: 'idle',
+        message: 'Custom endpoint cleared. Using built-in server Gemini pipeline.',
+      });
+      return;
+    }
+
+    setMultimodalVerifyState({
+      status: 'checking',
+      message: 'Verifying custom multimodal endpoint...',
+    });
+
+    try {
+      const res = await fetch('/api/multimodal/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: cleanedBaseUrl,
+          apiKey: cleanedApiKey,
+          model: cleanedModel,
+        }),
+      });
+      const rawText = await res.text().catch(() => '');
+      const data = JSON.parse(rawText) as { verified?: boolean; message?: string };
+      if (res.ok && data.verified) {
+        setMultimodalVerifyState({
+          status: 'verified',
+          message: data.message || 'Custom multimodal endpoint verified.',
+        });
+      } else {
+        setMultimodalVerifyState({
+          status: 'invalid',
+          message: data.message || 'Failed to verify custom multimodal endpoint.',
+        });
+      }
+    } catch {
+      setMultimodalVerifyState({
+        status: 'invalid',
+        message: 'Could not reach custom multimodal verification route.',
+      });
     }
   };
 
@@ -827,6 +981,123 @@ function SettingsDrawerContent({
                 </button>
               </form>
             </section>
+
+            <section className="pt-6 border-t border-[var(--border-subtle)] space-y-4">
+              <div className="space-y-1">
+                <h3 className="text-sm font-semibold text-[var(--text-primary)]">
+                  Custom Multimodal Endpoint (Optional)
+                </h3>
+                <p className="text-xs text-[var(--text-secondary)]">
+                  Optionally route 8-frame multimodal batch calls through an OpenAI-compatible vision endpoint or custom Gemini proxy.
+                </p>
+              </div>
+
+              <VerificationBanner
+                tone={
+                  multimodalVerifyState.status === 'verified'
+                    ? 'ok'
+                    : multimodalVerifyState.status === 'invalid'
+                    ? 'err'
+                    : multimodalVerifyState.status === 'checking'
+                    ? 'checking'
+                    : 'neutral'
+                }
+                title={
+                  multimodalVerifyState.status === 'verified'
+                    ? 'Custom multimodal endpoint verified'
+                    : multimodalVerifyState.status === 'invalid'
+                    ? 'Custom endpoint verification failed'
+                    : multimodalVerifyState.status === 'checking'
+                    ? 'Checking custom endpoint...'
+                    : settings.multimodalBaseUrl
+                    ? 'Custom endpoint configured'
+                    : 'Using default server Gemini pipeline'
+                }
+                message={multimodalVerifyState.message}
+                spinning={multimodalVerifyState.status === 'checking'}
+              />
+
+              <form onSubmit={handleSaveAndVerifyCustomMultimodal} className="space-y-3">
+                <div>
+                  <label
+                    htmlFor="settings-multimodal-base-url"
+                    className="block text-xs font-medium text-[var(--text-secondary)] mb-1"
+                  >
+                    Endpoint Base URL
+                  </label>
+                  <input
+                    id="settings-multimodal-base-url"
+                    type="text"
+                    value={multimodalBaseUrlDraft}
+                    onChange={(e) => setMultimodalBaseUrlDraft(e.target.value)}
+                    placeholder="https://api.openai.com/v1/chat/completions"
+                    spellCheck={false}
+                    autoComplete="off"
+                    className="w-full h-10 px-3 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-lg text-xs font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:bg-[var(--bg-surface)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent-soft)] transition-colors"
+                  />
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor="settings-multimodal-model"
+                      className="block text-xs font-medium text-[var(--text-secondary)] mb-1"
+                    >
+                      Model Name
+                    </label>
+                    <input
+                      id="settings-multimodal-model"
+                      type="text"
+                      value={multimodalModelDraft}
+                      onChange={(e) => setMultimodalModelDraft(e.target.value)}
+                      placeholder="gpt-4o-mini / gemini-2.5-flash"
+                      spellCheck={false}
+                      autoComplete="off"
+                      className="w-full h-10 px-3 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-lg text-xs font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:bg-[var(--bg-surface)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent-soft)] transition-colors"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="settings-multimodal-api-key"
+                      className="block text-xs font-medium text-[var(--text-secondary)] mb-1"
+                    >
+                      Bearer / API Key (Optional)
+                    </label>
+                    <input
+                      id="settings-multimodal-api-key"
+                      type="password"
+                      value={multimodalApiKeyDraft}
+                      onChange={(e) => setMultimodalApiKeyDraft(e.target.value)}
+                      placeholder="sk-..."
+                      spellCheck={false}
+                      autoComplete="off"
+                      className="w-full h-10 px-3 bg-[var(--bg-subtle)] border border-[var(--border-subtle)] rounded-lg text-xs font-mono text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none focus:bg-[var(--bg-surface)] focus:border-[var(--accent)] focus:ring-2 focus:ring-[var(--accent-soft)] transition-colors"
+                    />
+                  </div>
+                </div>
+
+                <button
+                  type="submit"
+                  disabled={multimodalVerifyState.status === 'checking' || savingSettings}
+                  className="w-full h-10 px-4 bg-[var(--bg-subtle)] hover:bg-[var(--bg-hover)] border border-[var(--border-subtle)] disabled:opacity-50 text-[var(--text-primary)] font-semibold text-xs rounded-lg transition-colors inline-flex items-center justify-center gap-1.5 cursor-pointer"
+                >
+                  {multimodalVerifyState.status === 'checking' || savingSettings ? (
+                    <>
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      <span>Verifying endpoint</span>
+                    </>
+                  ) : savedFlag === 'custom-multimodal' ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-[var(--accent)]" />
+                      <span>Saved custom endpoint</span>
+                    </>
+                  ) : (
+                    <span>Save and verify custom endpoint</span>
+                  )}
+                </button>
+              </form>
+            </section>
           </>
         )}
 
@@ -985,6 +1256,12 @@ function SettingsDrawerContent({
 
 export function SettingsDrawer(props: SettingsDrawerProps) {
   const { isOpen, onClose, ...rest } = props;
+  const syncKey = `${rest.isSignedIn ? 'auth' : 'local'}:${rest.apiKey}:${
+    rest.settings.multimodalBaseUrl
+  }:${rest.settings.multimodalModel}:${rest.settings.multimodalAgentMd.length}:${
+    rest.settings.refinementAgentMd.length
+  }`;
+
   return (
     <AnimatePresence>
       {isOpen && (
@@ -998,7 +1275,7 @@ export function SettingsDrawer(props: SettingsDrawerProps) {
             className="fixed inset-0 bg-[var(--backdrop-bg)] backdrop-blur-xs"
             aria-hidden="true"
           />
-          <SettingsDrawerContent onClose={onClose} {...rest} />
+          <SettingsDrawerContent key={syncKey} onClose={onClose} {...rest} />
         </div>
       )}
     </AnimatePresence>

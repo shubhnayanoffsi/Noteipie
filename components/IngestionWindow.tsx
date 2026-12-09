@@ -177,7 +177,9 @@ export function IngestionWindow({
 
       <div className="flex items-center gap-3">
         <div className="flex-1 h-px bg-[var(--border-subtle)]" />
-        <span className="text-xs font-medium text-[var(--text-muted)]">or upload local media</span>
+        <span className="text-xs font-medium text-[var(--text-muted)]">
+          or upload local media
+        </span>
         <div className="flex-1 h-px bg-[var(--border-subtle)]" />
       </div>
 
@@ -187,7 +189,7 @@ export function IngestionWindow({
           type="file"
           className="hidden"
           onChange={handleFileChange}
-          accept="video/*,audio/*,.mp4,.webm,.mov,.mp3,.wav,.m4a,image/*,.pdf,.txt,.md,.markdown,.csv,.json"
+          accept="video/*,audio/*,.mp4,.webm,.mov,.mkv,.avi,.mp3,.wav,.m4a,image/*,.pdf,.txt,.md,.markdown,.csv,.json"
         />
 
         <div

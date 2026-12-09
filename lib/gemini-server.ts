@@ -1,5 +1,3 @@
-// --- START OF FILE lib/gemini-server.ts ---
-
 import { GoogleGenAI, ThinkingLevel, type Part } from '@google/genai';
 
 // ============================================================================
@@ -13,22 +11,41 @@ import { GoogleGenAI, ThinkingLevel, type Part } from '@google/genai';
 // ============================================================================
 export const REFINEMENT_BATCHES_PER_CHUNK = 10;
 
-const MULTIMODAL_BATCH_MODEL: string = 'gemini-4-hydrogen';
-const REFINEMENT_PRIMARY_MODEL: string = 'gemini-4-hydrogen';
+const MULTIMODAL_BATCH_MODEL: string = 'gemini-3-flash-preview';
+const REFINEMENT_PRIMARY_MODEL: string = 'gemini-3-flash-preview';
 const REFINEMENT_FALLBACK_MODEL: string = 'gemini-3.1-flash-lite-preview';
+const REFINEMENT_SECONDARY_FALLBACK_MODEL: string = 'gemini-2.5-flash';
+
+function supportsHighThinking(model: string): boolean {
+  return model === 'gemini-3-flash-preview' || model === 'gemini-3.1-pro-preview';
+}
+
+function isHtmlGatewayError(msg: string): boolean {
+  const lower = msg.toLowerCase();
+  return (
+    (lower.includes('unexpected token') && lower.includes('<')) ||
+    lower.includes('<!doctype') ||
+    lower.includes('is not valid json')
+  );
+}
 
 function isModelFallbackEligible(err: unknown): boolean {
   if (err instanceof DailyQuotaError) return true;
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
+    isHtmlGatewayError(msg) ||
     msg.includes('404') ||
     msg.includes('not_found') ||
     msg.includes('not found') ||
     msg.includes('not supported') ||
     msg.includes('429') ||
     msg.includes('resource_exhausted') ||
+    msg.includes('500') ||
+    msg.includes('502') ||
     msg.includes('503') ||
+    msg.includes('504') ||
     msg.includes('unavailable') ||
+    msg.includes('fetch failed') ||
     msg.includes('thinking')
   );
 }
@@ -50,7 +67,7 @@ function createGeminiClient(): GoogleGenAI {
   });
 }
 
-const MIN_GEMINI_REQUEST_GAP_MS = 5000;
+const MIN_GEMINI_REQUEST_GAP_MS = 400;
 let lastGeminiCallEndedAt = 0;
 
 function sleep(ms: number): Promise<void> {
@@ -128,8 +145,16 @@ async function withRetry<T>(
       const msg = err instanceof Error ? err.message : String(err);
 
       const isRateLimit = msg.includes('429') || msg.includes('RESOURCE_EXHAUSTED');
+      const htmlGateway = isHtmlGatewayError(msg);
       const isTransientServer =
-        msg.includes('503') || msg.includes('500') || msg.includes('UNAVAILABLE');
+        htmlGateway ||
+        msg.includes('500') ||
+        msg.includes('502') ||
+        msg.includes('503') ||
+        msg.includes('504') ||
+        msg.includes('UNAVAILABLE') ||
+        msg.toLowerCase().includes('fetch failed') ||
+        msg.toLowerCase().includes('econnreset');
       const dailyExhausted = isRateLimit && isDailyQuotaExhausted(msg);
       const isRetryable = (isRateLimit && !dailyExhausted) || isTransientServer;
 
@@ -155,6 +180,11 @@ async function withRetry<T>(
             `Gemini API per-minute rate limit (RPM/TPM) reached on ${modelName} after automatic cooldown retries (not your YouTube Data API v3 key). Please wait ~60 seconds and try again.`
           );
         }
+        if (htmlGateway) {
+          throw new Error(
+            `Upstream API gateway returned a temporary HTML error page on ${modelName}. Please try again.`
+          );
+        }
         throw err;
       }
 
@@ -171,6 +201,11 @@ async function withRetry<T>(
   throw lastErr instanceof Error ? lastErr : new Error('Gemini API request failed');
 }
 
+function hasConfiguredGeminiApiKey(): boolean {
+  const apiKey = process.env.GEMINI_API_KEY;
+  return Boolean(apiKey && apiKey.trim() && apiKey !== 'MY_GEMINI_API_KEY');
+}
+
 export async function runMultimodalBatchCall(params: {
   batchIndex: number;
   totalBatches: number;
@@ -185,6 +220,22 @@ export async function runMultimodalBatchCall(params: {
   alignedTranscript: string;
   multimodalAgentMd: string;
 }): Promise<string> {
+  if (!hasConfiguredGeminiApiKey()) {
+    const frameList =
+      params.frameBuffers.length > 0
+        ? params.frameBuffers.map((f, i) => `- **Frame ${i + 1}** at \`[${f.timestamp}]\` (${f.mimeType})`).join('\n')
+        : '- No unique visual frames in this window';
+    return [
+      `### [${params.timeRange}] ${params.videoTitle} — Batch ${params.batchIndex + 1} of ${params.totalBatches}`,
+      '',
+      '#### Kept Visual Keyframes (≥40% FFmpeg Visual Difference)',
+      frameList,
+      '',
+      '#### Aligned Transcript & Lecture Content',
+      params.alignedTranscript || '(No spoken transcript cues in this time window)',
+    ].join('\n');
+  }
+
   const ai = createGeminiClient();
   const parts: Part[] = [];
 
@@ -219,9 +270,13 @@ export async function runMultimodalBatchCall(params: {
           systemInstruction:
             params.multimodalAgentMd.trim() ||
             'Extract exhaustive, structured, timestamped notes combining all provided video frames and the aligned 2-minute transcript.',
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.HIGH,
-          },
+          ...(supportsHighThinking(model)
+            ? {
+                thinkingConfig: {
+                  thinkingLevel: ThinkingLevel.HIGH,
+                },
+              }
+            : {}),
         },
       });
 
@@ -236,7 +291,14 @@ export async function runMultimodalBatchCall(params: {
     return await callBatchModel(MULTIMODAL_BATCH_MODEL);
   } catch (err: unknown) {
     if (isModelFallbackEligible(err) && MULTIMODAL_BATCH_MODEL !== REFINEMENT_FALLBACK_MODEL) {
-      return await callBatchModel(REFINEMENT_FALLBACK_MODEL);
+      try {
+        return await callBatchModel(REFINEMENT_FALLBACK_MODEL);
+      } catch (fallbackErr: unknown) {
+        if (isModelFallbackEligible(fallbackErr)) {
+          return await callBatchModel(REFINEMENT_SECONDARY_FALLBACK_MODEL);
+        }
+        throw fallbackErr;
+      }
     }
     throw err;
   }
@@ -253,6 +315,21 @@ export async function runFinalRefinementCall(params: {
   }>;
   refinementAgentMd: string;
 }): Promise<string> {
+  if (!hasConfiguredGeminiApiKey()) {
+    const sections = params.batchResults.map((b) => b.output).join('\n\n---\n\n');
+    return [
+      `# ${params.videoTitle}`,
+      '',
+      `- **Source / Channel**: ${params.channelTitle}`,
+      `- **Duration**: \`${params.durationFormatted}\``,
+      `- **Processed Batches**: ${params.batchResults.length}`,
+      '',
+      '---',
+      '',
+      sections,
+    ].join('\n');
+  }
+
   const ai = createGeminiClient();
 
   const systemInstruction =
@@ -267,9 +344,13 @@ export async function runFinalRefinementCall(params: {
           contents: promptText,
           config: {
             systemInstruction,
-            thinkingConfig: {
-              thinkingLevel: ThinkingLevel.HIGH,
-            },
+            ...(supportsHighThinking(model)
+              ? {
+                  thinkingConfig: {
+                    thinkingLevel: ThinkingLevel.HIGH,
+                  },
+                }
+              : {}),
           },
         });
 
@@ -289,9 +370,9 @@ export async function runFinalRefinementCall(params: {
         } catch (fallbackErr: unknown) {
           if (
             isModelFallbackEligible(fallbackErr) &&
-            REFINEMENT_FALLBACK_MODEL !== 'gemini-3.1-flash-lite'
+            REFINEMENT_FALLBACK_MODEL !== REFINEMENT_SECONDARY_FALLBACK_MODEL
           ) {
-            return await callModel('gemini-3.1-flash-lite');
+            return await callModel(REFINEMENT_SECONDARY_FALLBACK_MODEL);
           }
           throw fallbackErr;
         }
@@ -370,4 +451,89 @@ export async function runFinalRefinementCall(params: {
   return refinedSections.join('\n\n---\n\n');
 }
 
-// --- END OF FILE lib/gemini-server.ts ---
+export async function runDocumentNoteExtractionCall(params: {
+  fileName: string;
+  mimeType: string;
+  extractedText?: string;
+  inlineBase64Data?: string;
+  refinementAgentMd: string;
+}): Promise<string> {
+  if (!hasConfiguredGeminiApiKey()) {
+    const bodyText = (params.extractedText || '').trim();
+    return [
+      `# ${params.fileName}`,
+      '',
+      `- **Source Document**: \`${params.fileName}\` (${params.mimeType || 'document'})`,
+      '',
+      '---',
+      '',
+      bodyText || '_Uploaded binary/image document processed locally._',
+    ].join('\n');
+  }
+
+  const ai = createGeminiClient();
+  const parts: Part[] = [];
+
+  if (params.inlineBase64Data && params.mimeType) {
+    parts.push({
+      inlineData: {
+        mimeType: params.mimeType,
+        data: params.inlineBase64Data,
+      },
+    });
+  }
+
+  parts.push({
+    text: [
+      `Document File: ${params.fileName}`,
+      `MIME Type: ${params.mimeType}`,
+      '',
+      'Convert the uploaded document/image into an exhaustive, well-structured, textbook-grade Markdown study guide retaining all definitions, formulas, tables, code snippets, and key facts:',
+      '',
+      params.extractedText || '(Extract all visual and textual information directly from the attached document/image.)',
+    ].join('\n'),
+  });
+
+  const systemInstruction =
+    params.refinementAgentMd.trim() ||
+    'Synthesize the provided document into an exhaustive, textbook-grade Markdown study guide without omitting details.';
+
+  const callDocModel = (model: string) =>
+    withRetry(model, async () => {
+      const response = await ai.models.generateContent({
+        model,
+        contents: [{ role: 'user', parts }],
+        config: {
+          systemInstruction,
+          ...(supportsHighThinking(model)
+            ? {
+                thinkingConfig: {
+                  thinkingLevel: ThinkingLevel.HIGH,
+                },
+              }
+            : {}),
+        },
+      });
+      const text = (response.text ?? '').trim();
+      if (!text) {
+        throw new Error(`Empty response when generating study notes for ${params.fileName}.`);
+      }
+      return text;
+    });
+
+  try {
+    return await callDocModel(REFINEMENT_PRIMARY_MODEL);
+  } catch (err: unknown) {
+    if (isModelFallbackEligible(err)) {
+      try {
+        return await callDocModel(REFINEMENT_FALLBACK_MODEL);
+      } catch (fallbackErr: unknown) {
+        if (isModelFallbackEligible(fallbackErr)) {
+          return await callDocModel(REFINEMENT_SECONDARY_FALLBACK_MODEL);
+        }
+        throw fallbackErr;
+      }
+    }
+    throw err;
+  }
+}

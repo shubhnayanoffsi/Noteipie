@@ -120,10 +120,10 @@ export function FramesGallery({
           </div>
           <div className="space-y-1.5 max-w-md mx-auto">
             <h2 className="text-base font-semibold text-[var(--text-primary)]">
-              No kept frames yet
+              No kept frames active
             </h2>
             <p className="text-xs text-[var(--text-secondary)] leading-relaxed">
-              Submit a YouTube lecture URL or upload a video in the Workspace. Every frame that passes the ≥40% visual difference check (captured at native resolution in 0.95 WebP) will appear here.
+              When you submit a YouTube lecture URL or select a local video in Browse File, every 15s frame kept by the FFmpeg filter (≥40% visual diff · 0.95 WebP) is shown here during processing and automatically resets when the Live Pipeline reaches 100%.
             </p>
           </div>
           <div>

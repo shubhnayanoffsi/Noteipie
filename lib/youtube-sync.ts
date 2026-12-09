@@ -1,5 +1,3 @@
-// --- START OF FILE lib/youtube-sync.ts ---
-
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
@@ -43,7 +41,7 @@ export interface SynchronizedFrame {
   frameFile: string;
   mimeType: 'image/webp';
   diffPercent: number;
-  frameSource: 'hd-video-stream' | 'storyboard-crop' | 'thumbnail-fallback';
+  frameSource: 'hd-video-stream' | 'storyboard-crop' | 'thumbnail-fallback' | 'local-video';
   transcriptCues: TranscriptCue[];
   transcriptText: string;
 }
@@ -95,8 +93,10 @@ export interface KeptFramePreview {
   fileName: string;
   mimeType: 'image/webp';
   diffPercent: number;
-  frameSource: 'hd-video-stream' | 'storyboard-crop' | 'thumbnail-fallback';
+  frameSource: 'hd-video-stream' | 'storyboard-crop' | 'thumbnail-fallback' | 'local-video';
   dataUrl: string;
+  width?: number;
+  height?: number;
 }
 
 export interface SyncJobState {
@@ -145,10 +145,31 @@ interface StoryboardLevel {
 
 const globalStore = globalThis as typeof globalThis & {
   __mediaPipelineJobs?: Map<string, SyncJobState>;
+  __mediaPipelineJobFrames?: Map<string, Map<string, Buffer>>;
 };
 
 const jobsMap = globalStore.__mediaPipelineJobs ?? new Map<string, SyncJobState>();
 globalStore.__mediaPipelineJobs = jobsMap;
+
+const jobFramesMap =
+  globalStore.__mediaPipelineJobFrames ?? new Map<string, Map<string, Buffer>>();
+globalStore.__mediaPipelineJobFrames = jobFramesMap;
+
+export function storeJobFrameBuffer(jobId: string, fileName: string, buf: Buffer): string {
+  let perJob = jobFramesMap.get(jobId);
+  if (!perJob) {
+    perJob = new Map<string, Buffer>();
+    jobFramesMap.set(jobId, perJob);
+  }
+  perJob.set(fileName, buf);
+  return `/api/youtube/jobs/${encodeURIComponent(jobId)}/frames/${encodeURIComponent(fileName)}`;
+}
+
+export function getJobFrameBuffer(jobId: string, fileName: string): Buffer | null {
+  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(jobId)) return null;
+  if (!/^[a-zA-Z0-9._-]{4,120}$/.test(fileName)) return null;
+  return jobFramesMap.get(jobId)?.get(fileName) ?? null;
+}
 
 export function extractVideoId(input: string): string | null {
   if (!input || typeof input !== 'string') return null;
@@ -464,28 +485,31 @@ function selectBestVideoStreamUrl(streamingData: unknown): string | undefined {
       typeof f?.mimeType === 'string' &&
       f.mimeType.startsWith('video/mp4') &&
       typeof f?.height === 'number' &&
-      f.height >= 360
+      f.height >= 360 &&
+      f.height <= 1080
   );
 
   if (videoCandidates.length === 0) return undefined;
 
-  // Sort by native resolution height descending (highest native resolution first, no downscaling)
+  // Sort by resolution height descending up to 1080p
   videoCandidates.sort((a, b) => (b.height || 0) - (a.height || 0));
   return videoCandidates[0]?.url;
 }
 
 /**
- * Optional local `yt-dlp` helper: if the user has `yt-dlp` installed on their machine,
- * this fetches the highest native-resolution MP4 stream URL for `ffmpeg`.
+ * Optional local `yt-dlp` helper: resolves a <=1080p MP4 stream URL for `ffmpeg`.
  */
 async function tryResolveStreamUrlWithYtDlp(videoId: string): Promise<string | undefined> {
   try {
     const { stdout } = await execFileAsync(
       'yt-dlp',
       [
+        '--no-playlist',
+        '--extractor-args',
+        'youtube:player_client=android,web',
         '-g',
         '-f',
-        'bestvideo[ext=mp4]/best[ext=mp4]/best',
+        'bestvideo[height<=1080][ext=mp4]/best[height<=1080][ext=mp4]/best',
         `https://www.youtube.com/watch?v=${videoId}`,
       ],
       { timeout: 12000 }
@@ -641,7 +665,7 @@ export async function measureFrameDifferenceWithFfmpeg(
   return Math.max(0, Math.min(1, 1 - ssimAll));
 }
 
-interface ExtractedFrameRecord {
+export interface ExtractedFrameRecord {
   frameIndex: number;
   startSec: number;
   endSec: number;
@@ -651,11 +675,13 @@ interface ExtractedFrameRecord {
   frameFile: string;
   mimeType: 'image/webp';
   diffPercent: number;
-  frameSource: 'hd-video-stream' | 'storyboard-crop' | 'thumbnail-fallback';
+  frameSource: 'hd-video-stream' | 'storyboard-crop' | 'thumbnail-fallback' | 'local-video';
   dataUrl: string;
+  width?: number;
+  height?: number;
 }
 
-function buildSynchronizedBatches(
+export function buildSynchronizedBatches(
   frames: ExtractedFrameRecord[],
   transcript: TranscriptCue[],
   effectiveDuration: number
@@ -730,6 +756,7 @@ function buildSynchronizedBatches(
  *    otherwise immediately deletes it from disk to avoid redundant multimodal API calls.
  */
 async function extractFramesEvery15Seconds(params: {
+  jobId: string;
   videoId: string;
   durationSeconds: number;
   videoStreamUrl?: string;
@@ -747,8 +774,15 @@ async function extractFramesEvery15Seconds(params: {
   scannedCount: number;
   deletedCount: number;
 }> {
-  const { videoId, durationSeconds, videoStreamUrl, storyboardLevel, jobDir, onFrameExtracted } =
-    params;
+  const {
+    jobId,
+    videoId,
+    durationSeconds,
+    videoStreamUrl,
+    storyboardLevel,
+    jobDir,
+    onFrameExtracted,
+  } = params;
   const framesDir = path.join(jobDir, 'frames');
   const sheetsDir = path.join(jobDir, 'sheets');
   await fs.mkdir(framesDir, { recursive: true });
@@ -874,8 +908,11 @@ async function extractFramesEvery15Seconds(params: {
           'thumbnail-fallback';
         let captured = false;
 
-        // 1) Native-resolution direct video stream capture via ffmpeg -> 0.95 WebP (NO resizing)
-        if (videoStreamUrl && streamExtractionFailedCount < 3) {
+        // Prefer storyboard sheet cropping on long videos (>24 candidate frames) when storyboard is available
+        // so we don't spawn hundreds of remote HTTP ffmpeg connections; otherwise use direct <=1080p stream
+        const preferStoryboardForSpeed = Boolean(storyboardLevel && timestamps.length > 24);
+
+        if (videoStreamUrl && streamExtractionFailedCount < 2 && !preferStoryboardForSpeed) {
           try {
             await execFileAsync(
               'ffmpeg',
@@ -895,7 +932,7 @@ async function extractFramesEvery15Seconds(params: {
                 String(FRAME_WEBP_QUALITY),
                 outPath,
               ],
-              { timeout: 15000 }
+              { timeout: 10000 }
             );
             frameSource = 'hd-video-stream';
             captured = true;
@@ -974,7 +1011,7 @@ async function extractFramesEvery15Seconds(params: {
             let dataUrl = '';
             try {
               const buf = await fs.readFile(outPath);
-              dataUrl = encodeWebpDataUrl(buf);
+              dataUrl = storeJobFrameBuffer(jobId, fileName, buf);
             } catch {
               dataUrl = '';
             }
@@ -1139,7 +1176,8 @@ async function processTwoMinuteBatchesWithSetInterval(params: {
 
 async function inlineReferencedFramesIfPresent(
   markdown: string,
-  frames: SynchronizedFrame[]
+  frames: SynchronizedFrame[],
+  jobId?: string
 ): Promise<string> {
   const frameRefPattern = /\[\[frame:(\d{1,2}:\d{2}(?::\d{2})?)\]\]/gi;
   const matches = [...markdown.matchAll(frameRefPattern)];
@@ -1153,17 +1191,25 @@ async function inlineReferencedFramesIfPresent(
   let updated = markdown;
   let embeddedCount = 0;
   for (const m of matches) {
-    if (embeddedCount >= 8) break;
     const ts = m[1];
+    if (embeddedCount >= 8) {
+      updated = updated.replace(m[0], `*(Frame at ${ts})*`);
+      continue;
+    }
     const matched = byTimestamp.get(ts);
-    if (!matched) continue;
+    if (!matched) {
+      updated = updated.replace(m[0], `*(Frame at ${ts})*`);
+      continue;
+    }
     try {
-      const buf = await fs.readFile(matched.frameFile);
+      const fileName = path.basename(matched.frameFile);
+      const cachedBuf = jobId ? getJobFrameBuffer(jobId, fileName) : null;
+      const buf = cachedBuf ?? (await fs.readFile(matched.frameFile));
       const dataUrl = encodeWebpDataUrl(buf);
       updated = updated.replace(m[0], `![Frame ${ts}](${dataUrl})`);
       embeddedCount += 1;
     } catch {
-      // Leave clean text fallback if file missing
+      updated = updated.replace(m[0], `*(Frame at ${ts})*`);
     }
   }
   return updated;
@@ -1179,6 +1225,7 @@ function evictStaleJobs(): void {
     const updatedMs = Date.parse(existing.updatedAt || existing.createdAt);
     if (isTerminal && Number.isFinite(updatedMs) && nowMs - updatedMs > JOB_RETENTION_TTL_MS) {
       jobsMap.delete(id);
+      jobFramesMap.delete(id);
     }
   }
 
@@ -1189,6 +1236,7 @@ function evictStaleJobs(): void {
     if (jobsMap.size <= MAX_JOBS_IN_MEMORY) break;
     if (existing.status === 'completed' || existing.status === 'error') {
       jobsMap.delete(id);
+      jobFramesMap.delete(id);
     }
   }
 
@@ -1196,6 +1244,7 @@ function evictStaleJobs(): void {
   for (const id of jobsMap.keys()) {
     if (jobsMap.size <= MAX_JOBS_IN_MEMORY) break;
     jobsMap.delete(id);
+    jobFramesMap.delete(id);
   }
 }
 
@@ -1367,6 +1416,34 @@ export async function startYouTubeNoteJob(params: {
       let transcriptLanguage = 'English';
       let transcriptNote: string | null = null;
 
+      // Check YouTube Data API v3 captions.list when API key is configured
+      if (resolvedKey) {
+        try {
+          const captionsApiUrl = `https://www.googleapis.com/youtube/v3/captions?part=snippet&videoId=${encodeURIComponent(
+            videoId
+          )}&key=${encodeURIComponent(resolvedKey)}`;
+          const capRes = await fetch(captionsApiUrl);
+          if (capRes.ok) {
+            const capJson = await capRes.json();
+            const capItems: Array<{ snippet?: { language?: string; name?: string } }> =
+              Array.isArray(capJson?.items) ? capJson.items : [];
+            if (capItems.length > 0) {
+              const preferred =
+                capItems.find((c) => c.snippet?.language?.startsWith('en')) ||
+                capItems.find((c) => c.snippet?.language?.startsWith('hi')) ||
+                capItems[0];
+              if (preferred?.snippet?.language) {
+                transcriptLanguage = preferred.snippet.name || preferred.snippet.language;
+              }
+              usedYouTubeApi = true;
+              apiSource = 'YouTube Data API v3 + yt-dlp';
+            }
+          }
+        } catch {
+          // Proceed with caption track fetching
+        }
+      }
+
       if (playerInfo.captionTracks.length > 0) {
         // Prefer English, then Hindi (for Indian lectures), then any available track
         const chosenTrack =
@@ -1378,7 +1455,7 @@ export async function startYouTubeNoteJob(params: {
           ) ||
           playerInfo.captionTracks[0];
         transcriptLanguage =
-          chosenTrack.name?.simpleText || chosenTrack.languageCode || 'Default';
+          chosenTrack.name?.simpleText || chosenTrack.languageCode || transcriptLanguage;
         transcript = await fetchCaptionCuesFromTrack(chosenTrack.baseUrl);
       }
 
@@ -1424,11 +1501,11 @@ export async function startYouTubeNoteJob(params: {
         'utf-8'
       );
 
-      // Step 2: Extract 1 High-Res frame every 15 seconds via Node.js setInterval + ffmpeg
+      // Step 2: Extract 1 High-Res frame every 15 seconds via yt-dlp stream + ffmpeg
       job.status = 'extracting_frames';
       const storyboardLevel = parseStoryboardSpec(playerInfo.storyboardSpec, durationSeconds);
-      const videoStreamUrl =
-        playerInfo.videoStreamUrl || (await tryResolveStreamUrlWithYtDlp(videoId));
+      const ytDlpStreamUrl = await tryResolveStreamUrlWithYtDlp(videoId);
+      const videoStreamUrl = ytDlpStreamUrl || playerInfo.videoStreamUrl;
 
       const effectiveDuration = durationSeconds > 0 ? durationSeconds : 60;
       const expectedFrames = Math.max(
@@ -1442,6 +1519,7 @@ export async function startYouTubeNoteJob(params: {
       saveJobInMemory(job);
 
       const { keptFrames } = await extractFramesEvery15Seconds({
+        jobId,
         videoId,
         durationSeconds: effectiveDuration,
         videoStreamUrl,
@@ -1464,28 +1542,48 @@ export async function startYouTubeNoteJob(params: {
         effectiveDuration
       );
 
+      const effectiveBatches: TwoMinuteBatch[] =
+        twoMinuteBatches.length > 0
+          ? twoMinuteBatches
+          : [
+              {
+                batchIndex: 0,
+                startSec: 0,
+                endSec: effectiveDuration,
+                timeRange: `00:00 - ${formatTimestamp(effectiveDuration)}`,
+                frames: [],
+                alignedTranscript:
+                  transcript.map((c) => `[${c.timestamp}] ${c.text}`).join(' ') ||
+                  '(No spoken transcript available for this video)',
+              },
+            ];
+
       await fs.writeFile(
         path.join(storageDir, 'synchronized.json'),
-        JSON.stringify({ metadata, frames: synchronizedFrames, batches: twoMinuteBatches }, null, 2),
+        JSON.stringify(
+          { metadata, frames: synchronizedFrames, batches: effectiveBatches },
+          null,
+          2
+        ),
         'utf-8'
       );
 
       // Step 3: Process 8 frames + 2-minute transcript batches via Node.js setInterval + multimodal AI
       job.status = 'processing_batches';
-      job.totalBatches = twoMinuteBatches.length;
+      job.totalBatches = effectiveBatches.length;
       job.completedBatches = 0;
       job.progressPercent = 40;
       saveJobInMemory(job);
 
       const batchResults = await processTwoMinuteBatchesWithSetInterval({
-        batches: twoMinuteBatches,
+        batches: effectiveBatches,
         videoTitle: metadata.title,
         multimodalAgentMd: multimodalPrompt,
         customMultimodalConfig: params.customMultimodalConfig ?? null,
         onBatchCompleted: (doneBatches, totalBatches) => {
           job.completedBatches = doneBatches;
           job.totalBatches = totalBatches;
-          job.progressPercent = 40 + Math.round((doneBatches / totalBatches) * 42);
+          job.progressPercent = 40 + Math.round((doneBatches / Math.max(1, totalBatches)) * 42);
           saveJobInMemory(job);
         },
       });
@@ -1505,7 +1603,8 @@ export async function startYouTubeNoteJob(params: {
 
       const finalMarkdown = await inlineReferencedFramesIfPresent(
         refinedRawMarkdown,
-        synchronizedFrames
+        synchronizedFrames,
+        jobId
       );
 
       job.finalNote = {
@@ -1520,20 +1619,25 @@ export async function startYouTubeNoteJob(params: {
         createdAtIso: new Date().toISOString(),
       };
 
-      // Step 5: Delete ALL temporary frames & transcript ONLY AFTER notes are prepared!
+      // Step 5: Delete ALL temporary files on disk ONLY AFTER notes are prepared!
       job.status = 'cleaning_temp';
       job.progressPercent = 96;
       saveJobInMemory(job);
 
+      await new Promise((r) => setTimeout(r, 400));
       await fs.rm(storageDir, { recursive: true, force: true }).catch(() => {});
       job.tempCleaned = true;
 
+      // Keep keptFramesList intact (served via /api/youtube/jobs/[jobId]/frames/[fileName])
+      // so users can switch to the Frames tab after 100% completion to inspect and download frames
       job.status = 'completed';
       job.progressPercent = 100;
       saveJobInMemory(job);
     } catch (err: unknown) {
       await fs.rm(storageDir, { recursive: true, force: true }).catch(() => {});
+      jobFramesMap.delete(jobId);
       job.tempCleaned = true;
+      job.keptFramesList = [];
       job.status = 'error';
       job.error =
         err instanceof Error ? err.message : 'Failed to generate notes from YouTube video';
@@ -1550,4 +1654,707 @@ export async function startYouTubeNoteJob(params: {
   return job;
 }
 
-// --- END OF FILE lib/youtube-sync.ts ---
+// ============================================================================
+// LARGE LOCAL VIDEO UPLOAD (2–4 GB+ CHUNKED STREAMING) + FASTER-WHISPER +
+// AUTOMATED 15-SECOND FFMPEG FRAME EXTRACTION & VISUAL DIFFERENCE FILTER
+// ============================================================================
+
+export interface LocalUploadSession {
+  uploadId: string;
+  fileName: string;
+  fileSize: number;
+  mimeType: string;
+  storageDir: string;
+  filePath: string;
+  receivedBytes: number;
+  totalChunks: number;
+  receivedChunks: number;
+  createdAt: string;
+}
+
+const globalUploadStore = globalThis as typeof globalThis & {
+  __mediaPipelineUploadSessions?: Map<string, LocalUploadSession>;
+};
+
+const uploadSessionsMap =
+  globalUploadStore.__mediaPipelineUploadSessions ?? new Map<string, LocalUploadSession>();
+globalUploadStore.__mediaPipelineUploadSessions = uploadSessionsMap;
+
+function sanitizeMediaExtension(fileName: string): string {
+  const ext = path.extname(fileName || '').toLowerCase();
+  if (
+    [
+      '.mp4',
+      '.webm',
+      '.mov',
+      '.mkv',
+      '.avi',
+      '.mp3',
+      '.wav',
+      '.m4a',
+      '.pdf',
+      '.txt',
+      '.md',
+      '.markdown',
+      '.docx',
+      '.html',
+      '.csv',
+      '.json',
+      '.png',
+      '.jpg',
+      '.jpeg',
+      '.webp',
+      '.gif',
+      '.svg',
+    ].includes(ext)
+  ) {
+    return ext;
+  }
+  return '.mp4';
+}
+
+const UPLOAD_SESSION_TTL_MS = 30 * 60 * 1000; // 30 minutes
+
+async function evictStaleUploadSessions(): Promise<void> {
+  const nowMs = Date.now();
+  for (const [id, sess] of uploadSessionsMap.entries()) {
+    const createdMs = Date.parse(sess.createdAt);
+    if (Number.isFinite(createdMs) && nowMs - createdMs > UPLOAD_SESSION_TTL_MS) {
+      uploadSessionsMap.delete(id);
+      await fs.rm(sess.storageDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}
+
+async function persistUploadSessionToDisk(session: LocalUploadSession): Promise<void> {
+  try {
+    await fs.writeFile(
+      path.join(session.storageDir, 'session.json'),
+      JSON.stringify(session),
+      'utf-8'
+    );
+  } catch {
+    // Best-effort disk persistence
+  }
+}
+
+async function loadUploadSessionFromDisk(uploadId: string): Promise<LocalUploadSession | null> {
+  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(uploadId)) return null;
+  try {
+    const raw = await fs.readFile(path.join(TEMP_STORE_ROOT, uploadId, 'session.json'), 'utf-8');
+    const parsed = JSON.parse(raw) as LocalUploadSession;
+    if (parsed && typeof parsed.uploadId === 'string' && typeof parsed.filePath === 'string') {
+      uploadSessionsMap.set(uploadId, parsed);
+      return parsed;
+    }
+  } catch {
+    // Session file does not exist on disk
+  }
+  return null;
+}
+
+export async function initLocalUploadSession(params: {
+  fileName: string;
+  fileSize: number;
+  mimeType?: string;
+  totalChunks?: number;
+}): Promise<LocalUploadSession> {
+  await evictStaleUploadSessions();
+  const uploadId = `local_${crypto.randomBytes(6).toString('hex')}`;
+  const storageDir = path.join(TEMP_STORE_ROOT, uploadId);
+  await fs.mkdir(storageDir, { recursive: true });
+
+  const ext = sanitizeMediaExtension(params.fileName);
+  const filePath = path.join(storageDir, `input_media${ext}`);
+  await fs.writeFile(filePath, Buffer.alloc(0));
+
+  const session: LocalUploadSession = {
+    uploadId,
+    fileName: params.fileName || 'Uploaded Lecture Video',
+    fileSize: Math.max(0, Number(params.fileSize) || 0),
+    mimeType: params.mimeType || 'video/mp4',
+    storageDir,
+    filePath,
+    receivedBytes: 0,
+    totalChunks: Math.max(1, Number(params.totalChunks) || 1),
+    receivedChunks: 0,
+    createdAt: new Date().toISOString(),
+  };
+
+  uploadSessionsMap.set(uploadId, session);
+  await persistUploadSessionToDisk(session);
+  return session;
+}
+
+export async function appendLocalUploadChunk(params: {
+  uploadId: string;
+  chunkIndex: number;
+  totalChunks: number;
+  chunkBuffer: Buffer;
+}): Promise<LocalUploadSession> {
+  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(params.uploadId)) {
+    throw new Error('Invalid upload session ID.');
+  }
+  const session =
+    uploadSessionsMap.get(params.uploadId) ?? (await loadUploadSessionFromDisk(params.uploadId));
+  if (!session) {
+    throw new Error('Upload session not found or expired.');
+  }
+  // Idempotent retry: if client retries the immediately preceding chunk that was already appended, return current session
+  if (session.receivedChunks > 0 && params.chunkIndex === session.receivedChunks - 1) {
+    return session;
+  }
+  if (params.chunkIndex !== session.receivedChunks) {
+    throw new Error(
+      `Out-of-order upload chunk: expected chunk ${session.receivedChunks}, received ${params.chunkIndex}.`
+    );
+  }
+
+  await fs.appendFile(session.filePath, params.chunkBuffer);
+  session.receivedBytes += params.chunkBuffer.length;
+  session.receivedChunks += 1;
+  session.totalChunks = Math.max(session.totalChunks, params.totalChunks || 1);
+  uploadSessionsMap.set(session.uploadId, session);
+  await persistUploadSessionToDisk(session);
+  return session;
+}
+
+export function getLocalUploadSession(uploadId: string): LocalUploadSession | null {
+  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(uploadId)) return null;
+  return uploadSessionsMap.get(uploadId) ?? null;
+}
+
+export async function resolveLocalUploadSession(
+  uploadId: string
+): Promise<LocalUploadSession | null> {
+  if (!/^[a-zA-Z0-9_-]{8,80}$/.test(uploadId)) return null;
+  return uploadSessionsMap.get(uploadId) ?? (await loadUploadSessionFromDisk(uploadId));
+}
+
+export async function cleanupLocalUploadSession(uploadId: string): Promise<void> {
+  const session =
+    uploadSessionsMap.get(uploadId) ?? (await loadUploadSessionFromDisk(uploadId));
+  uploadSessionsMap.delete(uploadId);
+  if (session?.storageDir) {
+    await fs.rm(session.storageDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+export function compute15SecondTimestamps(durationSeconds: number): number[] {
+  const effectiveDuration = Number.isFinite(durationSeconds) && durationSeconds > 0 ? durationSeconds : 15;
+  const timestamps: number[] = [];
+  for (let t = 0; t < effectiveDuration; t += FRAME_INTERVAL_SECONDS) {
+    timestamps.push(t);
+  }
+  if (timestamps.length === 0) {
+    timestamps.push(0);
+  }
+  return timestamps;
+}
+
+async function probeLocalMediaFile(filePath: string): Promise<{
+  durationSeconds: number;
+  width: number;
+  height: number;
+}> {
+  try {
+    const { stdout } = await execFileAsync(
+      'ffprobe',
+      [
+        '-v',
+        'error',
+        '-show_entries',
+        'format=duration:stream=width,height',
+        '-of',
+        'json',
+        filePath,
+      ],
+      { timeout: 15000 }
+    );
+    const parsed = JSON.parse(stdout);
+    const durRaw = parseFloat(parsed?.format?.duration || '0');
+    const durationSeconds = Number.isFinite(durRaw) && durRaw > 0 ? durRaw : 15;
+    const streams: Array<{ width?: number; height?: number }> = Array.isArray(parsed?.streams)
+      ? parsed.streams
+      : [];
+    const videoStream = streams.find((s) => typeof s.width === 'number' && s.width > 0);
+    return {
+      durationSeconds,
+      width: videoStream?.width || 0,
+      height: videoStream?.height || 0,
+    };
+  } catch {
+    return { durationSeconds: 15, width: 0, height: 0 };
+  }
+}
+
+async function runFasterWhisperTranscription(params: {
+  mediaFilePath: string;
+  outputJsonPath: string;
+}): Promise<{
+  cues: TranscriptCue[];
+  language: string;
+  note: string | null;
+}> {
+  const scriptPath = path.join(process.cwd(), 'scripts', 'faster_whisper_transcribe.py');
+  const pythonCandidates = ['/opt/faster-whisper-venv/bin/python', 'python3'];
+
+  let lastErrorNote: string | null = null;
+
+  for (const pyBin of pythonCandidates) {
+    try {
+      const { stdout } = await execFileAsync(
+        pyBin,
+        [
+          scriptPath,
+          '--input',
+          params.mediaFilePath,
+          '--output',
+          params.outputJsonPath,
+          '--model',
+          'base',
+        ],
+        { timeout: 600000, maxBuffer: 32 * 1024 * 1024 }
+      );
+      const lastJsonLine = stdout
+        .trim()
+        .split('\n')
+        .reverse()
+        .find((line) => line.trim().startsWith('{'));
+      if (lastJsonLine) {
+        const parsed = JSON.parse(lastJsonLine);
+        if (parsed.success && Array.isArray(parsed.cues)) {
+          return {
+            cues: parsed.cues as TranscriptCue[],
+            language: typeof parsed.language === 'string' ? parsed.language : 'en',
+            note: typeof parsed.note === 'string' ? parsed.note : null,
+          };
+        }
+        if (typeof parsed.error === 'string') {
+          lastErrorNote = parsed.error;
+        }
+      }
+    } catch (err) {
+      lastErrorNote = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  return {
+    cues: [],
+    language: 'en',
+    note: lastErrorNote || 'Faster-Whisper completed with no spoken cues',
+  };
+}
+
+/**
+ * Pure automated script (NO AI) that pulls 1 frame every 15 seconds from the local uploaded video
+ * at native resolution in 0.95 WebP, compares consecutive frames via FFmpeg SSIM (>=40% diff filter),
+ * keeps unique frames, and deletes duplicates.
+ */
+async function extractLocalVideoFramesEvery15Seconds(params: {
+  jobId: string;
+  mediaFilePath: string;
+  durationSeconds: number;
+  width: number;
+  height: number;
+  jobDir: string;
+  onFrameExtracted: (
+    scanned: number,
+    total: number,
+    kept: number,
+    deleted: number,
+    keptList: KeptFramePreview[]
+  ) => void;
+}): Promise<{
+  keptFrames: ExtractedFrameRecord[];
+  scannedCount: number;
+  deletedCount: number;
+}> {
+  const { jobId, mediaFilePath, durationSeconds, width, height, jobDir, onFrameExtracted } = params;
+  const framesDir = path.join(jobDir, 'frames');
+  await fs.mkdir(framesDir, { recursive: true });
+
+  const effectiveDuration = durationSeconds > 0 ? durationSeconds : 15;
+  const timestamps = compute15SecondTimestamps(effectiveDuration);
+
+  const keptFrames: ExtractedFrameRecord[] = [];
+  let lastKeptFramePath: string | null = null;
+  let scannedCount = 0;
+  let deletedCount = 0;
+
+  return new Promise((resolve, reject) => {
+    let cursor = 0;
+    let inFlight = false;
+
+    const intervalHandle = setInterval(async () => {
+      if (inFlight) return;
+      if (cursor >= timestamps.length) {
+        clearInterval(intervalHandle);
+        resolve({ keptFrames, scannedCount, deletedCount });
+        return;
+      }
+
+      inFlight = true;
+      const frameIndex = cursor;
+      const startSec = timestamps[cursor];
+      const endSec = Math.min(startSec + FRAME_INTERVAL_SECONDS, effectiveDuration);
+      cursor += 1;
+
+      const tsLabel = formatTimestamp(startSec);
+      const safeTs = tsLabel.replace(/:/g, '-');
+      const fileName = `frame_${String(frameIndex).padStart(4, '0')}_${safeTs}.webp`;
+      const outPath = path.join(framesDir, fileName);
+
+      try {
+        let captured = false;
+        try {
+          await execFileAsync(
+            'ffmpeg',
+            [
+              '-y',
+              '-loglevel',
+              'error',
+              '-ss',
+              String(startSec),
+              '-i',
+              mediaFilePath,
+              '-frames:v',
+              '1',
+              '-c:v',
+              'libwebp',
+              '-quality',
+              String(FRAME_WEBP_QUALITY),
+              outPath,
+            ],
+            { timeout: 20000 }
+          );
+          const stat = await fs.stat(outPath).catch(() => null);
+          captured = Boolean(stat && stat.size > 0);
+        } catch {
+          captured = false;
+        }
+
+        scannedCount += 1;
+
+        if (captured) {
+          let shouldKeep = true;
+          let diffPercent = 100;
+
+          if (lastKeptFramePath) {
+            try {
+              const diffRatio = await measureFrameDifferenceWithFfmpeg(lastKeptFramePath, outPath);
+              diffPercent = Math.round(diffRatio * 1000) / 10;
+              if (diffRatio < FRAME_DIFF_THRESHOLD) {
+                shouldKeep = false;
+              }
+            } catch {
+              shouldKeep = true;
+              diffPercent = 100;
+            }
+          }
+
+          if (shouldKeep) {
+            lastKeptFramePath = outPath;
+            let dataUrl = '';
+            try {
+              const buf = await fs.readFile(outPath);
+              dataUrl = storeJobFrameBuffer(jobId, fileName, buf);
+            } catch {
+              dataUrl = '';
+            }
+            keptFrames.push({
+              frameIndex,
+              startSec,
+              endSec,
+              timestamp: tsLabel,
+              timeRange: `${tsLabel} - ${formatTimestamp(endSec)}`,
+              fileName,
+              frameFile: outPath,
+              mimeType: FRAME_MIME_TYPE,
+              diffPercent,
+              frameSource: 'local-video',
+              dataUrl,
+              width: width || undefined,
+              height: height || undefined,
+            });
+          } else {
+            await fs.unlink(outPath).catch(() => {});
+            deletedCount += 1;
+          }
+        }
+
+        onFrameExtracted(
+          scannedCount,
+          timestamps.length,
+          keptFrames.length,
+          deletedCount,
+          keptFrames.map((f) => ({
+            frameIndex: f.frameIndex,
+            startSec: f.startSec,
+            endSec: f.endSec,
+            timestamp: f.timestamp,
+            timeRange: f.timeRange,
+            fileName: f.fileName,
+            mimeType: f.mimeType,
+            diffPercent: f.diffPercent,
+            frameSource: f.frameSource,
+            dataUrl: f.dataUrl,
+            width: f.width,
+            height: f.height,
+          }))
+        );
+
+        if (cursor >= timestamps.length) {
+          clearInterval(intervalHandle);
+          resolve({ keptFrames, scannedCount, deletedCount });
+        }
+      } catch (err) {
+        clearInterval(intervalHandle);
+        reject(err);
+      } finally {
+        inFlight = false;
+      }
+    }, 220);
+  });
+}
+
+export async function startLocalVideoNoteJob(params: {
+  uploadId: string;
+  multimodalAgentMd?: string | null;
+  refinementAgentMd?: string | null;
+  customMultimodalConfig?: CustomMultimodalConfig | null;
+  waitForCompletion?: boolean;
+}): Promise<SyncJobState> {
+  const session = await resolveLocalUploadSession(params.uploadId);
+  if (!session) {
+    throw new Error('Uploaded video session not found. Please select the video file again.');
+  }
+
+  const jobId = session.uploadId;
+  const storageDir = session.storageDir;
+  const now = new Date().toISOString();
+  const cleanTitle = session.fileName.replace(/\.[^.]+$/, '') || session.fileName;
+
+  const job: SyncJobState = {
+    jobId,
+    videoId: session.fileName,
+    url: `local://${session.fileName}`,
+    status: 'validating',
+    progressPercent: 10,
+    totalFrames: 0,
+    extractedFrames: 0,
+    keptFrames: 0,
+    deletedFrames: 0,
+    keptFramesList: [],
+    totalBatches: 0,
+    completedBatches: 0,
+    tempCleaned: false,
+    storageDir,
+    createdAt: now,
+    updatedAt: now,
+    error: null,
+    metadata: null,
+    finalNote: null,
+  };
+
+  saveJobInMemory(job);
+
+  const multimodalPrompt =
+    typeof params.multimodalAgentMd === 'string' && params.multimodalAgentMd.trim()
+      ? params.multimodalAgentMd
+      : DEFAULT_MULTIMODAL_AGENT_MD;
+
+  const refinementPrompt =
+    typeof params.refinementAgentMd === 'string' && params.refinementAgentMd.trim()
+      ? params.refinementAgentMd
+      : DEFAULT_REFINEMENT_AGENT_MD;
+
+  const runPipeline = async () => {
+    try {
+      // Step 1 & 2: Inspect media with ffprobe + transcribe whole video with Faster-Whisper
+      job.status = 'fetching_metadata';
+      job.progressPercent = 14;
+      saveJobInMemory(job);
+
+      const probe = await probeLocalMediaFile(session.filePath);
+      const transcriptJsonPath = path.join(storageDir, 'transcript.json');
+      const whisperResult = await runFasterWhisperTranscription({
+        mediaFilePath: session.filePath,
+        outputJsonPath: transcriptJsonPath,
+      });
+
+      const transcript = whisperResult.cues;
+      const effectiveDuration =
+        probe.durationSeconds > 0
+          ? probe.durationSeconds
+          : transcript.length > 0
+          ? Math.ceil(transcript[transcript.length - 1].end)
+          : 15;
+
+      const metadata: VideoMetadata = {
+        videoId: session.fileName,
+        url: `local://${session.fileName}`,
+        title: cleanTitle,
+        channelTitle: 'Local Lecture Upload (Faster-Whisper)',
+        durationSeconds: Math.round(effectiveDuration),
+        durationFormatted: formatTimestamp(effectiveDuration),
+        thumbnail: '',
+        description: `Uploaded local file (${session.fileName}) transcribed with Faster-Whisper.`,
+        usedYouTubeApi: false,
+        apiSource: 'Faster-Whisper (int8)',
+        hasTranscript: transcript.length > 0,
+        transcriptLanguage: whisperResult.language,
+        transcriptCount: transcript.length,
+        transcriptNote: whisperResult.note,
+      };
+
+      job.metadata = metadata;
+      job.progressPercent = 24;
+      saveJobInMemory(job);
+
+      await fs.writeFile(
+        path.join(storageDir, 'metadata.json'),
+        JSON.stringify(metadata, null, 2),
+        'utf-8'
+      );
+
+      // Step 3: Automated script (no AI) pulls 15-second frames + FFmpeg >=40% diff filter
+      job.status = 'extracting_frames';
+      const expectedtimestamps = compute15SecondTimestamps(effectiveDuration);
+      job.totalFrames = expectedtimestamps.length;
+      job.keptFrames = 0;
+      job.deletedFrames = 0;
+      job.keptFramesList = [];
+      saveJobInMemory(job);
+
+      const { keptFrames } = await extractLocalVideoFramesEvery15Seconds({
+        jobId,
+        mediaFilePath: session.filePath,
+        durationSeconds: effectiveDuration,
+        width: probe.width,
+        height: probe.height,
+        jobDir: storageDir,
+        onFrameExtracted: (scannedCount, totalCount, keptCount, deletedCount, keptList) => {
+          job.extractedFrames = scannedCount;
+          job.totalFrames = totalCount;
+          job.keptFrames = keptCount;
+          job.deletedFrames = deletedCount;
+          job.keptFramesList = keptList;
+          job.progressPercent = 24 + Math.round((scannedCount / Math.max(1, totalCount)) * 20);
+          saveJobInMemory(job);
+        },
+      });
+
+      // Immediately remove the raw uploaded video file after frame extraction to free /tmp disk space
+      await fs.unlink(session.filePath).catch(() => {});
+
+      const { synchronizedFrames, twoMinuteBatches } = buildSynchronizedBatches(
+        keptFrames,
+        transcript,
+        effectiveDuration
+      );
+
+      // Ensure at least 1 batch if video is audio-only or had 0 visual frames
+      const effectiveBatches: TwoMinuteBatch[] =
+        twoMinuteBatches.length > 0
+          ? twoMinuteBatches
+          : [
+              {
+                batchIndex: 0,
+                startSec: 0,
+                endSec: effectiveDuration,
+                timeRange: `00:00 - ${formatTimestamp(effectiveDuration)}`,
+                frames: [],
+                alignedTranscript:
+                  transcript.map((c) => `[${c.timestamp}] ${c.text}`).join(' ') ||
+                  '(No speech detected by Faster-Whisper)',
+              },
+            ];
+
+      // Step 4: Multimodal batches (unique frames + Faster-Whisper transcript)
+      job.status = 'processing_batches';
+      job.totalBatches = effectiveBatches.length;
+      job.completedBatches = 0;
+      job.progressPercent = 46;
+      saveJobInMemory(job);
+
+      const batchResults = await processTwoMinuteBatchesWithSetInterval({
+        batches: effectiveBatches,
+        videoTitle: metadata.title,
+        multimodalAgentMd: multimodalPrompt,
+        customMultimodalConfig: params.customMultimodalConfig ?? null,
+        onBatchCompleted: (doneBatches, totalBatches) => {
+          job.completedBatches = doneBatches;
+          job.totalBatches = totalBatches;
+          job.progressPercent = 46 + Math.round((doneBatches / Math.max(1, totalBatches)) * 38);
+          saveJobInMemory(job);
+        },
+      });
+
+      // Step 5: Refine final notes
+      job.status = 'refining_notes';
+      job.progressPercent = 88;
+      saveJobInMemory(job);
+
+      const refinedRawMarkdown = await runFinalRefinementCall({
+        videoTitle: metadata.title,
+        channelTitle: metadata.channelTitle,
+        durationFormatted: metadata.durationFormatted,
+        batchResults,
+        refinementAgentMd: refinementPrompt,
+      });
+
+      const finalMarkdown = await inlineReferencedFramesIfPresent(
+        refinedRawMarkdown,
+        synchronizedFrames,
+        jobId
+      );
+
+      job.finalNote = {
+        title: metadata.title,
+        videoId: metadata.videoId,
+        videoUrl: metadata.url,
+        channelTitle: metadata.channelTitle,
+        durationFormatted: metadata.durationFormatted,
+        contentMarkdown: finalMarkdown,
+        batchCount: batchResults.length,
+        totalFrames: synchronizedFrames.length,
+        createdAtIso: new Date().toISOString(),
+      };
+
+      // Step 6: Save to Library & clean the temporary transcription and frame files on disk
+      job.status = 'cleaning_temp';
+      job.progressPercent = 96;
+      saveJobInMemory(job);
+
+      await new Promise((r) => setTimeout(r, 400));
+      await fs.rm(storageDir, { recursive: true, force: true }).catch(() => {});
+      uploadSessionsMap.delete(session.uploadId);
+      job.tempCleaned = true;
+
+      // Preserve keptFramesList (served via /api/youtube/jobs/[jobId]/frames/[fileName])
+      // so users can view and download extracted frames in the Frames tab after completion
+      job.status = 'completed';
+      job.progressPercent = 100;
+      saveJobInMemory(job);
+    } catch (err: unknown) {
+      await fs.rm(storageDir, { recursive: true, force: true }).catch(() => {});
+      uploadSessionsMap.delete(session.uploadId);
+      jobFramesMap.delete(jobId);
+      job.tempCleaned = true;
+      job.keptFramesList = [];
+      job.status = 'error';
+      job.error =
+        err instanceof Error ? err.message : 'Failed to process uploaded lecture video';
+      saveJobInMemory(job);
+    }
+  };
+
+  if (params.waitForCompletion) {
+    await runPipeline();
+  } else {
+    void runPipeline();
+  }
+
+  return job;
+}

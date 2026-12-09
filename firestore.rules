@@ -7,6 +7,12 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Connection validation probe (used by testConnection() on boot)
+    match /test/connection {
+      allow get: if true;
+      allow list, write: if false;
+    }
+
     // Shared hardened primitives
     function isSignedIn() {
       return request.auth != null;

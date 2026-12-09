@@ -75,19 +75,30 @@ interface RemoteJobState {
 
 const INITIAL_YOUTUBE_STEPS: PipelineStep[] = [
   { id: 'step-1', title: 'Validate URL', status: 'idle' },
-  { id: 'step-2', title: 'Fetch metadata and transcript', status: 'idle' },
-  { id: 'step-3', title: 'FFmpeg filter (≥40% diff · 0.95 WebP)', status: 'idle' },
-  { id: 'step-4', title: 'Multimodal batches (unique frames)', status: 'idle' },
+  { id: 'step-2', title: 'Fetch transcript & video frames', status: 'idle' },
+  { id: 'step-3', title: 'Filter unique frames', status: 'idle' },
+  { id: 'step-4', title: 'Process multimodal batches', status: 'idle' },
   { id: 'step-5', title: 'Refine final notes', status: 'idle' },
-  { id: 'step-6', title: 'Save to Library and clean temp files', status: 'idle' },
+  { id: 'step-6', title: 'Save to Library & clean temp files', status: 'idle' },
+];
+
+const INITIAL_LOCAL_VIDEO_STEPS: PipelineStep[] = [
+  { id: 'step-1', title: 'Upload & validate media', status: 'idle' },
+  { id: 'step-2', title: 'Transcribe audio track', status: 'idle' },
+  { id: 'step-3', title: 'Extract & filter 15s frames', status: 'idle' },
+  { id: 'step-4', title: 'Process multimodal batches', status: 'idle' },
+  { id: 'step-5', title: 'Refine final notes', status: 'idle' },
+  { id: 'step-6', title: 'Save to Library & clean temp files', status: 'idle' },
 ];
 
 const INITIAL_FILE_STEPS: PipelineStep[] = [
   { id: 'step-1', title: 'Validate file', status: 'idle' },
   { id: 'step-2', title: 'Read content', status: 'idle' },
-  { id: 'step-3', title: 'Parse structure', status: 'idle' },
-  { id: 'step-4', title: 'Ready', status: 'idle' },
+  { id: 'step-3', title: 'Synthesize study notes', status: 'idle' },
+  { id: 'step-4', title: 'Save to Library', status: 'idle' },
 ];
+
+const UPLOAD_CHUNK_SIZE_BYTES = 2 * 1024 * 1024; // 2 MB slices to stay safely below proxy body limits for 2-4 GB+ files
 
 const LOCAL_SETTINGS_KEY = 'mediapipeline_local_settings_v1';
 const THEME_STORAGE_KEY = 'mediapipeline_ui_theme_v2';
@@ -100,148 +111,116 @@ function formatFileSize(bytes: number): string {
   return `${parseFloat((bytes / Math.pow(k, i)).toFixed(2))} ${sizes[i]}`;
 }
 
-function formatMediaDuration(totalSeconds: number): string {
-  if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return '00:00';
-  const s = Math.max(0, Math.floor(totalSeconds));
-  const hrs = Math.floor(s / 3600);
-  const mins = Math.floor((s % 3600) / 60);
-  const secs = s % 60;
-  if (hrs > 0) {
-    return `${hrs.toString().padStart(2, '0')}:${mins.toString().padStart(2, '0')}:${secs
-      .toString()
-      .padStart(2, '0')}`;
+async function parseJsonResponse<T = Record<string, unknown>>(
+  res: Response,
+  fallbackError: string
+): Promise<T> {
+  const rawText = await res.text().catch(() => '');
+  const trimmed = rawText.trim();
+  if (trimmed) {
+    try {
+      return JSON.parse(trimmed) as T;
+    } catch {
+      // Response was HTML (e.g., <!doctype html>) or non-JSON
+    }
   }
-  return `${mins.toString().padStart(2, '0')}:${secs.toString().padStart(2, '0')}`;
+  const statusMsg =
+    res.status === 413
+      ? 'Upload chunk exceeded proxy request limit (HTTP 413).'
+      : `${fallbackError}${res.status ? ` (HTTP ${res.status})` : ''}`;
+  return {
+    success: false,
+    error: statusMsg,
+  } as unknown as T;
 }
 
-async function inspectAudioDuration(objectUrl: string): Promise<number> {
-  return new Promise((resolve) => {
-    const audio = document.createElement('audio');
-    audio.preload = 'metadata';
-    const done = (dur: number) => {
-      audio.src = '';
-      resolve(Number.isFinite(dur) && dur > 0 ? dur : 0);
-    };
-    const timer = setTimeout(() => done(0), 5000);
-    audio.onloadedmetadata = () => {
-      clearTimeout(timer);
-      done(audio.duration);
-    };
-    audio.onerror = () => {
-      clearTimeout(timer);
-      done(0);
-    };
-    audio.src = objectUrl;
+async function uploadFileInChunks(params: {
+  file: File;
+  mimeType: string;
+  signal: AbortSignal;
+  isCurrentRun: () => boolean;
+  onChunkUploaded?: (uploadedBytes: number, chunkIndex: number, totalChunks: number) => void;
+}): Promise<string> {
+  const totalChunks = Math.max(1, Math.ceil(params.file.size / UPLOAD_CHUNK_SIZE_BYTES));
+
+  const initRes = await fetch('/api/upload/init', {
+    method: 'POST',
+    signal: params.signal,
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fileName: params.file.name,
+      fileSize: params.file.size,
+      mimeType: params.mimeType,
+      totalChunks,
+    }),
   });
-}
+  const initData = await parseJsonResponse<{
+    success?: boolean;
+    uploadId?: string;
+    error?: string;
+  }>(initRes, 'Failed to initialize upload session.');
 
-async function inspectAndSampleVideoFrames(objectUrl: string): Promise<{
-  durationSeconds: number;
-  width: number;
-  height: number;
-  frames: CapturedPreviewFrame[];
-}> {
-  return new Promise((resolve) => {
-    const video = document.createElement('video');
-    video.preload = 'auto';
-    video.muted = true;
-    video.playsInline = true;
+  if (!initRes.ok || !initData.success || !initData.uploadId) {
+    throw new Error(initData.error || 'Failed to initialize upload session.');
+  }
 
-    let finished = false;
-    const finish = (result: {
-      durationSeconds: number;
-      width: number;
-      height: number;
-      frames: CapturedPreviewFrame[];
-    }) => {
-      if (finished) return;
-      finished = true;
-      video.src = '';
-      resolve(result);
-    };
+  const uploadId = initData.uploadId;
 
-    const timeout = setTimeout(
-      () => finish({ durationSeconds: 0, width: 0, height: 0, frames: [] }),
-      12000
-    );
+  for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex++) {
+    if (!params.isCurrentRun()) return uploadId;
+    const start = chunkIndex * UPLOAD_CHUNK_SIZE_BYTES;
+    const end = Math.min(params.file.size, start + UPLOAD_CHUNK_SIZE_BYTES);
+    const chunkBlob = params.file.slice(start, end);
 
-    video.onloadedmetadata = async () => {
-      const durationSeconds = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 0;
-      const width = video.videoWidth || 0;
-      const height = video.videoHeight || 0;
-
-      if (!width || !height) {
-        clearTimeout(timeout);
-        finish({ durationSeconds, width, height, frames: [] });
-        return;
-      }
-
-      const canvas = document.createElement('canvas');
-      // Capture at native resolution (NO resizing)
-      canvas.width = width;
-      canvas.height = height;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) {
-        clearTimeout(timeout);
-        finish({ durationSeconds, width, height, frames: [] });
-        return;
-      }
-
-      const sampleCount = durationSeconds > 0 ? Math.min(4, Math.max(1, Math.ceil(durationSeconds / 15))) : 1;
-      const sampleTimes: number[] = [];
-      for (let i = 0; i < sampleCount; i++) {
-        sampleTimes.push(
-          sampleCount === 1
-            ? Math.min(0.5, durationSeconds)
-            : Math.min(durationSeconds - 0.1, (durationSeconds * i) / sampleCount)
-        );
-      }
-
-      const frames: CapturedPreviewFrame[] = [];
-
-      const seekAndCapture = (timeSec: number): Promise<void> =>
-        new Promise((resSeek) => {
-          const onSeeked = () => {
-            video.removeEventListener('seeked', onSeeked);
-            try {
-              ctx.drawImage(video, 0, 0, width, height);
-              // Native resolution + 0.95 WebP
-              const dataUrl = canvas.toDataURL('image/webp', 0.95);
-              frames.push({
-                timestamp: formatMediaDuration(timeSec),
-                dataUrl,
-                width,
-                height,
-              });
-            } catch {
-              // Ignore frame capture error
-            }
-            resSeek();
-          };
-          video.addEventListener('seeked', onSeeked);
-          try {
-            video.currentTime = Math.max(0, timeSec);
-          } catch {
-            video.removeEventListener('seeked', onSeeked);
-            resSeek();
-          }
+    let chunkOk = false;
+    let lastChunkErr = '';
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const chunkRes = await fetch('/api/upload/chunk', {
+          method: 'POST',
+          signal: params.signal,
+          headers: {
+            'Content-Type': 'application/octet-stream',
+            'x-upload-id': uploadId,
+            'x-chunk-index': String(chunkIndex),
+            'x-total-chunks': String(totalChunks),
+          },
+          body: chunkBlob,
         });
+        const chunkData = await parseJsonResponse<{
+          success?: boolean;
+          error?: string;
+        }>(chunkRes, `Failed uploading chunk ${chunkIndex + 1} of ${totalChunks}.`);
 
-      for (const t of sampleTimes) {
-        await seekAndCapture(t);
+        if (chunkRes.ok && chunkData.success) {
+          chunkOk = true;
+          break;
+        }
+        lastChunkErr =
+          chunkData.error || `Failed uploading chunk ${chunkIndex + 1} of ${totalChunks}.`;
+      } catch (err: unknown) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          throw err;
+        }
+        lastChunkErr =
+          err instanceof Error
+            ? err.message
+            : `Failed uploading chunk ${chunkIndex + 1} of ${totalChunks}.`;
       }
 
-      clearTimeout(timeout);
-      finish({ durationSeconds, width, height, frames });
-    };
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, 800 * attempt));
+      }
+    }
 
-    video.onerror = () => {
-      clearTimeout(timeout);
-      finish({ durationSeconds: 0, width: 0, height: 0, frames: [] });
-    };
+    if (!chunkOk) {
+      throw new Error(lastChunkErr);
+    }
 
-    video.src = objectUrl;
-  });
+    params.onChunkUploaded?.(end, chunkIndex, totalChunks);
+  }
+
+  return uploadId;
 }
 
 function subscribeApiKey(callback: () => void) {
@@ -254,7 +233,12 @@ function subscribeApiKey(callback: () => void) {
 }
 
 function getApiKeySnapshot() {
-  return localStorage.getItem('youtube_data_api_key') || '';
+  if (typeof window === 'undefined') return '';
+  try {
+    return localStorage.getItem('youtube_data_api_key') || '';
+  } catch {
+    return '';
+  }
 }
 
 function getServerApiKeySnapshot() {
@@ -271,7 +255,12 @@ function subscribeTheme(callback: () => void) {
 }
 
 function getThemeSnapshot(): 'light' | 'dark' {
-  return localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light';
+  if (typeof window === 'undefined') return 'light';
+  try {
+    return localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light';
+  } catch {
+    return 'light';
+  }
 }
 
 function getServerThemeSnapshot(): 'light' | 'dark' {
@@ -314,7 +303,7 @@ function readLocalSettings(): UserSettingsData {
   }
 }
 
-function mapJobToSteps(job: RemoteJobState): PipelineStep[] {
+function mapJobToSteps(job: RemoteJobState, isLocalVideo = false): PipelineStep[] {
   const isErr = job.status === 'error';
   const meta = job.metadata;
   const hasUrlValid =
@@ -323,8 +312,8 @@ function mapJobToSteps(job: RemoteJobState): PipelineStep[] {
     !['queued', 'validating', 'error'].includes(job.status);
 
   const framesDone =
-    job.totalFrames > 0 &&
-    job.extractedFrames >= job.totalFrames &&
+    (job.totalFrames > 0 || job.tempCleaned) &&
+    (job.extractedFrames >= job.totalFrames || job.tempCleaned) &&
     ['processing_batches', 'refining_notes', 'cleaning_temp', 'completed'].includes(job.status);
 
   const batchesDone =
@@ -345,7 +334,7 @@ function mapJobToSteps(job: RemoteJobState): PipelineStep[] {
   return [
     {
       id: 'step-1',
-      title: 'Validate URL',
+      title: isLocalVideo ? 'Upload & validate media' : 'Validate URL',
       status: s1Failed
         ? 'failed'
         : hasUrlValid
@@ -353,11 +342,15 @@ function mapJobToSteps(job: RemoteJobState): PipelineStep[] {
         : job.status === 'queued' || job.status === 'validating'
         ? 'in_progress'
         : 'idle',
-      detail: job.videoId ? `ID: ${job.videoId}` : undefined,
+      detail: job.videoId
+        ? isLocalVideo
+          ? `Uploaded: ${job.videoId}`
+          : `ID: ${job.videoId}`
+        : undefined,
     },
     {
       id: 'step-2',
-      title: 'Fetch metadata and transcript',
+      title: isLocalVideo ? 'Transcribe audio track' : 'Fetch transcript & video frames',
       status: s2Failed
         ? 'failed'
         : meta
@@ -367,13 +360,17 @@ function mapJobToSteps(job: RemoteJobState): PipelineStep[] {
         : 'idle',
       detail: meta
         ? `${meta.title} · ${
-            meta.hasTranscript ? `${meta.transcriptCount} cues` : 'No transcript available'
+            meta.hasTranscript
+              ? `${meta.transcriptCount} cues`
+              : isLocalVideo
+              ? 'No speech cues detected'
+              : 'No transcript available'
           }`
         : undefined,
     },
     {
       id: 'step-3',
-      title: 'FFmpeg filter (≥40% diff · 0.95 WebP)',
+      title: isLocalVideo ? 'Extract & filter 15s frames' : 'Filter unique frames',
       status: s3Failed
         ? 'failed'
         : framesDone || (isErr && job.totalBatches > 0)
@@ -390,7 +387,7 @@ function mapJobToSteps(job: RemoteJobState): PipelineStep[] {
     },
     {
       id: 'step-4',
-      title: 'Multimodal batches (unique frames)',
+      title: 'Process multimodal batches',
       status: s4Failed
         ? 'failed'
         : batchesDone
@@ -415,7 +412,7 @@ function mapJobToSteps(job: RemoteJobState): PipelineStep[] {
     },
     {
       id: 'step-6',
-      title: 'Save to Library and clean temp files',
+      title: 'Save to Library & clean temp files',
       status: s6Failed
         ? 'failed'
         : job.status === 'completed'
@@ -423,7 +420,7 @@ function mapJobToSteps(job: RemoteJobState): PipelineStep[] {
         : job.status === 'cleaning_temp'
         ? 'in_progress'
         : 'idle',
-      detail: job.tempCleaned ? 'Temp frames and transcript removed' : undefined,
+      detail: job.tempCleaned ? 'Temp disk files cleaned · Kept frames ready in Frames tab' : undefined,
     },
   ];
 }
@@ -678,7 +675,12 @@ function MediaPipelineApp() {
         }),
       });
 
-      const data = await response.json();
+      const data = await parseJsonResponse<{
+        success?: boolean;
+        jobId?: string;
+        job?: RemoteJobState;
+        error?: string;
+      }>(response, 'Failed to start YouTube note pipeline.');
       if (runId !== activeRunIdRef.current) return;
 
       if (!response.ok || !data.success || !data.jobId) {
@@ -700,20 +702,17 @@ function MediaPipelineApp() {
             signal: controller.signal,
           });
           if (!res.ok || runId !== activeRunIdRef.current) return;
-          const payload = await res.json();
+          const payload = await parseJsonResponse<{ job?: RemoteJobState }>(
+            res,
+            'Failed to poll YouTube job status.'
+          );
           const job: RemoteJobState | undefined = payload?.job;
           if (!job || finalized || runId !== activeRunIdRef.current) return;
 
-          setPipelineSteps(mapJobToSteps(job));
+          setPipelineSteps(mapJobToSteps(job, false));
           setProgressOverride(job.progressPercent);
           if (job.metadata?.title) {
             setActiveSourceName(job.metadata.title);
-          }
-          setIsExtractingFrames(job.status === 'extracting_frames');
-          setTotalScannedFrames(job.extractedFrames || 0);
-          setDeletedFramesCount(job.deletedFrames || 0);
-          if (Array.isArray(job.keptFramesList)) {
-            setKeptFramesList(job.keptFramesList);
           }
 
           if (job.status === 'completed' && job.finalNote) {
@@ -721,6 +720,14 @@ function MediaPipelineApp() {
             if (pollTimerRef.current) {
               clearInterval(pollTimerRef.current);
               pollTimerRef.current = null;
+            }
+
+            // Preserve kept frames upon 100% completion so users can inspect & download them in the Frames tab
+            setIsExtractingFrames(false);
+            setTotalScannedFrames(job.extractedFrames || 0);
+            setDeletedFramesCount(job.deletedFrames || 0);
+            if (Array.isArray(job.keptFramesList)) {
+              setKeptFramesList(job.keptFramesList);
             }
 
             const localFallback: StudyNoteRecord = {
@@ -757,8 +764,20 @@ function MediaPipelineApp() {
               clearInterval(pollTimerRef.current);
               pollTimerRef.current = null;
             }
+            setKeptFramesList([]);
+            setTotalScannedFrames(0);
+            setDeletedFramesCount(0);
+            setIsExtractingFrames(false);
             setOverallStatus('error');
             setErrorMessage(job.error || 'Note generation failed.');
+          } else {
+            // While FFmpeg filter & pipeline are running (before 100%), show all kept frames inside Kept Frames
+            setIsExtractingFrames(job.status === 'extracting_frames');
+            setTotalScannedFrames(job.extractedFrames || 0);
+            setDeletedFramesCount(job.deletedFrames || 0);
+            if (Array.isArray(job.keptFramesList)) {
+              setKeptFramesList(job.keptFramesList);
+            }
           }
         } catch {
           // Keep polling on transient network or abort errors
@@ -787,15 +806,240 @@ function MediaPipelineApp() {
     clearActiveRun();
     revokePreviewUrl();
     const runId = activeRunIdRef.current;
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     setActiveSourceType('file');
     setActiveSourceName(file.name);
     setUploadedFileData(null);
     setOverallStatus('processing');
-    setProgressOverride(15);
+    setProgressOverride(2);
     setErrorMessage(null);
     setLatestCompletedNoteId(null);
+    setKeptFramesList([]);
+    setTotalScannedFrames(0);
+    setDeletedFramesCount(0);
+    setIsExtractingFrames(false);
 
+    const sizeFormatted = formatFileSize(file.size);
+    const lowerName = file.name.toLowerCase();
+    const isVideo =
+      file.type.startsWith('video/') ||
+      lowerName.endsWith('.mp4') ||
+      lowerName.endsWith('.webm') ||
+      lowerName.endsWith('.mov') ||
+      lowerName.endsWith('.mkv') ||
+      lowerName.endsWith('.avi');
+    const isAudio =
+      file.type.startsWith('audio/') ||
+      lowerName.endsWith('.mp3') ||
+      lowerName.endsWith('.wav') ||
+      lowerName.endsWith('.m4a');
+    const isText =
+      file.type.startsWith('text/') ||
+      lowerName.endsWith('.txt') ||
+      lowerName.endsWith('.md') ||
+      lowerName.endsWith('.markdown') ||
+      lowerName.endsWith('.json') ||
+      lowerName.endsWith('.csv');
+
+    // If user uploads a video or audio lecture, run the full Chunked Upload (supports 2-4 GB+) +
+    // Faster-Whisper transcription + Automated 15s FFmpeg frame filter + Multimodal Batch + Refine Notes pipeline
+    if (isVideo || isAudio) {
+      const previewUrl = URL.createObjectURL(file);
+      previewUrlRef.current = previewUrl;
+
+      setUploadedFileData({
+        file,
+        name: file.name,
+        size: sizeFormatted,
+        type: file.type || (isVideo ? 'video/mp4' : 'audio/mpeg'),
+        previewUrl,
+      });
+
+      const initialVideoSteps: PipelineStep[] = INITIAL_LOCAL_VIDEO_STEPS.map((s, idx) => ({
+        ...s,
+        status: idx === 0 ? 'in_progress' : 'idle',
+        detail: idx === 0 ? `Preparing chunked stream (${sizeFormatted})...` : undefined,
+      }));
+      setPipelineSteps(initialVideoSteps);
+
+      try {
+        const uploadId = await uploadFileInChunks({
+          file,
+          mimeType: file.type || (isVideo ? 'video/mp4' : 'audio/mpeg'),
+          signal: controller.signal,
+          isCurrentRun: () => runId === activeRunIdRef.current,
+          onChunkUploaded: (uploadedBytes, chunkIndex, totalChunks) => {
+            if (runId !== activeRunIdRef.current) return;
+            const uploadFraction = file.size > 0 ? uploadedBytes / file.size : 1;
+            const stepProgress = 2 + Math.round(uploadFraction * 8);
+            setProgressOverride(stepProgress);
+            setPipelineSteps((prev) =>
+              prev.map((step, i) =>
+                i === 0
+                  ? {
+                      ...step,
+                      status: 'in_progress',
+                      detail: `Streaming ${formatFileSize(uploadedBytes)} / ${sizeFormatted} (chunk ${
+                        chunkIndex + 1
+                      }/${totalChunks})`,
+                    }
+                  : step
+              )
+            );
+          },
+        });
+        if (runId !== activeRunIdRef.current) return;
+
+        const startRes = await fetch('/api/upload/start', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uploadId,
+            multimodalAgentMd: settings.multimodalAgentMd,
+            refinementAgentMd: settings.refinementAgentMd,
+            multimodalBaseUrl: settings.multimodalBaseUrl,
+            multimodalApiKey: settings.multimodalApiKey,
+            multimodalModel: settings.multimodalModel,
+          }),
+        });
+        const startData = await parseJsonResponse<{
+          success?: boolean;
+          jobId?: string;
+          job?: RemoteJobState;
+          error?: string;
+        }>(startRes, 'Failed to start Faster-Whisper video pipeline.');
+        if (runId !== activeRunIdRef.current) return;
+        if (!startRes.ok || !startData.success || !startData.jobId) {
+          throw new Error(startData.error || 'Failed to start Faster-Whisper video pipeline.');
+        }
+
+        const jobId: string = startData.jobId;
+        if (startData.job) {
+          setPipelineSteps(mapJobToSteps(startData.job, true));
+          setProgressOverride(startData.job.progressPercent ?? 12);
+        }
+
+        let finalized = false;
+        const pollLocalJobOnce = async () => {
+          if (finalized || runId !== activeRunIdRef.current) return;
+          try {
+            const res = await fetch(`/api/youtube/jobs/${encodeURIComponent(jobId)}`, {
+              cache: 'no-store',
+              signal: controller.signal,
+            });
+            if (!res.ok || runId !== activeRunIdRef.current) return;
+            const payload = await parseJsonResponse<{ job?: RemoteJobState }>(
+              res,
+              'Failed to poll video job status.'
+            );
+            const job: RemoteJobState | undefined = payload?.job;
+            if (!job || finalized || runId !== activeRunIdRef.current) return;
+
+            setPipelineSteps(mapJobToSteps(job, true));
+            setProgressOverride(job.progressPercent);
+            if (job.metadata?.durationFormatted) {
+              setUploadedFileData((prev) =>
+                prev
+                  ? {
+                      ...prev,
+                      durationFormatted: job.metadata?.durationFormatted || prev.durationFormatted,
+                    }
+                  : prev
+              );
+            }
+
+            if (job.status === 'completed' && job.finalNote) {
+              finalized = true;
+              if (pollTimerRef.current) {
+                clearInterval(pollTimerRef.current);
+                pollTimerRef.current = null;
+              }
+
+              // Preserve kept frames upon 100% completion so users can view/download them in the Frames tab
+              setIsExtractingFrames(false);
+              setTotalScannedFrames(job.extractedFrames || 0);
+              setDeletedFramesCount(job.deletedFrames || 0);
+              if (Array.isArray(job.keptFramesList)) {
+                setKeptFramesList(job.keptFramesList);
+              }
+
+              const localFallback: StudyNoteRecord = {
+                id: `note_${job.jobId}`,
+                ownerUid: 'local',
+                ...job.finalNote,
+              };
+
+              let savedRecord: StudyNoteRecord = localFallback;
+              if (userRef.current) {
+                try {
+                  savedRecord = await saveUserNote(userRef.current.uid, {
+                    id: `note_${job.jobId}`,
+                    ...job.finalNote,
+                  });
+                } catch (saveErr: unknown) {
+                  if (runId !== activeRunIdRef.current) return;
+                  setAuthError(
+                    saveErr instanceof Error
+                      ? `Notes saved locally because cloud sync failed: ${saveErr.message}`
+                      : 'Notes saved locally because cloud sync failed.'
+                  );
+                }
+              }
+
+              if (runId !== activeRunIdRef.current) return;
+              setNotes((prev) => [savedRecord, ...prev.filter((n) => n.id !== savedRecord.id)]);
+              setLatestCompletedNoteId(savedRecord.id);
+              setOverallStatus('completed');
+              setProgressOverride(100);
+            } else if (job.status === 'error') {
+              finalized = true;
+              if (pollTimerRef.current) {
+                clearInterval(pollTimerRef.current);
+                pollTimerRef.current = null;
+              }
+              setKeptFramesList([]);
+              setTotalScannedFrames(0);
+              setDeletedFramesCount(0);
+              setIsExtractingFrames(false);
+              setOverallStatus('error');
+              setErrorMessage(job.error || 'Local video processing failed.');
+            } else {
+              // While FFmpeg filter & pipeline are active (before 100%), display kept frames in Kept Frames tab
+              setIsExtractingFrames(job.status === 'extracting_frames');
+              setTotalScannedFrames(job.extractedFrames || 0);
+              setDeletedFramesCount(job.deletedFrames || 0);
+              if (Array.isArray(job.keptFramesList)) {
+                setKeptFramesList(job.keptFramesList);
+              }
+            }
+          } catch {
+            // Keep polling on transient network errors
+          }
+        };
+
+        void pollLocalJobOnce();
+        pollTimerRef.current = setInterval(() => {
+          void pollLocalJobOnce();
+        }, 450);
+      } catch (err: unknown) {
+        if (runId !== activeRunIdRef.current) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+
+        clearActiveRun();
+        const message = err instanceof Error ? err.message : 'Video upload failed.';
+        setPipelineSteps((prev) =>
+          prev.map((step) => (step.status === 'in_progress' ? { ...step, status: 'failed' } : step))
+        );
+        setOverallStatus('error');
+        setErrorMessage(message);
+      }
+      return;
+    }
+
+    // Non-video/audio files (documents/images)
     const steps: PipelineStep[] = INITIAL_FILE_STEPS.map((s) => ({
       ...s,
       status: 'idle',
@@ -805,26 +1049,6 @@ function MediaPipelineApp() {
     setPipelineSteps([...steps]);
 
     try {
-      const sizeFormatted = formatFileSize(file.size);
-      const lowerName = file.name.toLowerCase();
-      const isVideo =
-        file.type.startsWith('video/') ||
-        lowerName.endsWith('.mp4') ||
-        lowerName.endsWith('.webm') ||
-        lowerName.endsWith('.mov');
-      const isAudio =
-        file.type.startsWith('audio/') ||
-        lowerName.endsWith('.mp3') ||
-        lowerName.endsWith('.wav') ||
-        lowerName.endsWith('.m4a');
-      const isText =
-        file.type.startsWith('text/') ||
-        lowerName.endsWith('.txt') ||
-        lowerName.endsWith('.md') ||
-        lowerName.endsWith('.markdown') ||
-        lowerName.endsWith('.json') ||
-        lowerName.endsWith('.csv');
-
       steps[0].status = 'completed';
       steps[0].detail = `${sizeFormatted} · ${file.type || 'file'}`;
       steps[1].status = 'in_progress';
@@ -849,74 +1073,24 @@ function MediaPipelineApp() {
       }
 
       steps[1].status = 'completed';
-      steps[1].detail = isVideo
-        ? 'Video stream loaded'
-        : isAudio
-        ? 'Audio stream loaded'
-        : isText
-        ? `${lineCount ?? 0} lines read`
-        : 'Binary buffer ready';
+      steps[1].detail = isText ? `${lineCount ?? 0} lines read` : 'Binary buffer ready';
       steps[2].status = 'in_progress';
       setPipelineSteps([...steps]);
       setProgressOverride(70);
 
-      let structureDetail = file.type || 'Loaded';
-      if (isVideo) {
-        const videoInfo = await inspectAndSampleVideoFrames(previewUrl);
-        if (runId !== activeRunIdRef.current) return;
-        if (videoInfo.durationSeconds > 0) {
-          durationFormatted = formatMediaDuration(videoInfo.durationSeconds);
-        }
-        if (videoInfo.width > 0 && videoInfo.height > 0) {
-          dimensions = `${videoInfo.width}×${videoInfo.height}`;
-        }
-        capturedFrames = videoInfo.frames;
-        const localKept: KeptFrameItem[] = capturedFrames.map((f, idx) => ({
-          frameIndex: idx,
-          timestamp: f.timestamp,
-          timeRange: `Timestamp ${f.timestamp}`,
-          fileName: `frame_${String(idx).padStart(4, '0')}_${f.timestamp.replace(/:/g, '-')}.webp`,
-          mimeType: 'image/webp',
-          diffPercent: 100,
-          frameSource: 'local-video',
-          dataUrl: f.dataUrl,
-          width: f.width,
-          height: f.height,
-        }));
-        setKeptFramesList(localKept);
-        setTotalScannedFrames(localKept.length);
-        setDeletedFramesCount(0);
-        setIsExtractingFrames(false);
-        const parts = [
-          dimensions,
-          durationFormatted,
-          capturedFrames.length > 0 ? `${capturedFrames.length} WebP frames (0.95)` : null,
-        ].filter(Boolean);
-        structureDetail = parts.join(' · ') || 'Video ready';
-      } else if (isAudio) {
-        const durSec = await inspectAudioDuration(previewUrl);
-        if (runId !== activeRunIdRef.current) return;
-        if (durSec > 0) {
-          durationFormatted = formatMediaDuration(durSec);
-          structureDetail = `Duration ${durationFormatted}`;
-        } else {
-          structureDetail = 'Audio ready';
-        }
-      } else if (isText) {
-        structureDetail = `${lineCount ?? 0} lines · ${wordCount ?? 0} words`;
-      }
+      const structureDetail = isText
+        ? `${lineCount ?? 0} lines · ${wordCount ?? 0} words`
+        : file.type || 'Loaded';
 
-      steps[2].status = 'completed';
-      steps[2].detail = structureDetail;
-      steps[3].status = 'completed';
-      steps[3].detail = 'Loaded in File Viewer';
+      steps[2].status = 'in_progress';
+      steps[2].detail = `Generating study notes (${structureDetail})...`;
       setPipelineSteps([...steps]);
 
       setUploadedFileData({
         file,
         name: file.name,
         size: sizeFormatted,
-        type: file.type || (isVideo ? 'video' : isAudio ? 'audio' : 'file'),
+        type: file.type || 'file',
         previewUrl,
         textContent,
         lineCount,
@@ -926,10 +1100,100 @@ function MediaPipelineApp() {
         capturedFrames,
       });
 
+      let docRes: Response;
+      if (file.size > UPLOAD_CHUNK_SIZE_BYTES) {
+        const uploadId = await uploadFileInChunks({
+          file,
+          mimeType: file.type || 'application/octet-stream',
+          signal: controller.signal,
+          isCurrentRun: () => runId === activeRunIdRef.current,
+          onChunkUploaded: (uploadedBytes, chunkIndex, totalChunks) => {
+            if (runId !== activeRunIdRef.current) return;
+            steps[2].detail = `Uploading ${formatFileSize(uploadedBytes)} / ${sizeFormatted} (chunk ${
+              chunkIndex + 1
+            }/${totalChunks})...`;
+            setPipelineSteps([...steps]);
+          },
+        });
+        if (runId !== activeRunIdRef.current) return;
+
+        steps[2].detail = `Synthesizing study notes (${structureDetail})...`;
+        setPipelineSteps([...steps]);
+
+        docRes = await fetch('/api/notes/document', {
+          method: 'POST',
+          signal: controller.signal,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            uploadId,
+            refinementAgentMd: settings.refinementAgentMd,
+          }),
+        });
+      } else {
+        const docFormData = new FormData();
+        docFormData.append('file', file);
+        docFormData.append('refinementAgentMd', settings.refinementAgentMd);
+
+        docRes = await fetch('/api/notes/document', {
+          method: 'POST',
+          signal: controller.signal,
+          body: docFormData,
+        });
+      }
+
+      const docData = await parseJsonResponse<{
+        success?: boolean;
+        finalNote?: RemoteJobState['finalNote'];
+        error?: string;
+      }>(docRes, 'Failed to generate notes from uploaded file.');
+      if (runId !== activeRunIdRef.current) return;
+      if (!docRes.ok || !docData.success || !docData.finalNote) {
+        throw new Error(docData.error || 'Failed to generate notes from uploaded file.');
+      }
+
+      steps[2].status = 'completed';
+      steps[2].detail = 'Study notes synthesized';
+      steps[3].status = 'in_progress';
+      steps[3].detail = 'Saving to Library...';
+      setPipelineSteps([...steps]);
+      setProgressOverride(92);
+
+      const docNoteId = `note_${docData.finalNote.videoId}`;
+      const localFallback: StudyNoteRecord = {
+        id: docNoteId,
+        ownerUid: 'local',
+        ...docData.finalNote,
+      };
+
+      let savedRecord: StudyNoteRecord = localFallback;
+      if (userRef.current) {
+        try {
+          savedRecord = await saveUserNote(userRef.current.uid, {
+            id: docNoteId,
+            ...docData.finalNote,
+          });
+        } catch (saveErr: unknown) {
+          if (runId !== activeRunIdRef.current) return;
+          setAuthError(
+            saveErr instanceof Error
+              ? `Notes saved locally because cloud sync failed: ${saveErr.message}`
+              : 'Notes saved locally because cloud sync failed.'
+          );
+        }
+      }
+
+      if (runId !== activeRunIdRef.current) return;
+      steps[3].status = 'completed';
+      steps[3].detail = 'Saved to Library';
+      setPipelineSteps([...steps]);
+
+      setNotes((prev) => [savedRecord, ...prev.filter((n) => n.id !== savedRecord.id)]);
+      setLatestCompletedNoteId(savedRecord.id);
       setProgressOverride(100);
       setOverallStatus('completed');
     } catch (err: unknown) {
       if (runId !== activeRunIdRef.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
       const message = err instanceof Error ? err.message : 'File upload failed.';
       steps.forEach((s) => {
         if (s.status === 'in_progress') s.status = 'failed';
@@ -1110,7 +1374,7 @@ function MediaPipelineApp() {
                   Turn lectures into study notes
                 </h1>
                 <p className="text-sm text-[var(--text-secondary)]">
-                  Submit a YouTube video to extract 15s frames, batch transcript context, and store printable notes.
+                  Paste a YouTube lecture URL or upload a local lecture video or document to generate structured, printable study notes.
                 </p>
               </div>
             </div>

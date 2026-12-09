@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
+import fs from 'node:fs/promises';
 import zlib from 'node:zlib';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { resolveLocalUploadSession, cleanupLocalUploadSession } from '@/lib/youtube-sync';
 
 export const runtime = 'nodejs';
 
@@ -211,43 +213,54 @@ async function extractPdfTextWithGeminiFallback(buf: Buffer): Promise<string> {
 
   const apiKey = process.env.GEMINI_API_KEY;
   if (apiKey && apiKey !== 'MY_GEMINI_API_KEY') {
-    try {
-      const ai = new GoogleGenAI({
-        apiKey,
-        httpOptions: {
-          headers: {
-            'User-Agent': 'aistudio-build',
-          },
+    const ai = new GoogleGenAI({
+      apiKey,
+      httpOptions: {
+        headers: {
+          'User-Agent': 'aistudio-build',
         },
-      });
-      const response = await ai.models.generateContent({
-        model: 'gemini-4-hydrogen',
-        contents: [
-          {
-            role: 'user',
-            parts: [
-              {
-                inlineData: {
-                  mimeType: 'application/pdf',
-                  data: buf.toString('base64'),
+      },
+    });
+    const candidateModels = [
+      'gemini-3-flash-preview',
+      'gemini-3.1-flash-lite-preview',
+      'gemini-2.5-flash',
+    ];
+
+    for (const model of candidateModels) {
+      try {
+        const response = await ai.models.generateContent({
+          model,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                {
+                  inlineData: {
+                    mimeType: 'application/pdf',
+                    data: buf.toString('base64'),
+                  },
                 },
-              },
-              {
-                text: 'Extract and return the full text and markdown instructions from this PDF document verbatim without summarizing or omitting any rules.',
-              },
-            ],
-          },
-        ],
-        config: {
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.HIGH,
-          },
-        },
-      });
-      const text = (response.text ?? '').trim();
-      if (text) return text;
-    } catch {
-      // Fall back to local extraction if Gemini call fails
+                {
+                  text: 'Extract and return the full text and markdown instructions from this PDF document verbatim without summarizing or omitting any rules.',
+                },
+              ],
+            },
+          ],
+          config:
+            model === 'gemini-3-flash-preview'
+              ? {
+                  thinkingConfig: {
+                    thinkingLevel: ThinkingLevel.HIGH,
+                  },
+                }
+              : undefined,
+        });
+        const text = (response.text ?? '').trim();
+        if (text) return text;
+      } catch (err) {
+        console.warn(`PDF extraction fallback failed on ${model}:`, err instanceof Error ? err.message : err);
+      }
     }
   }
 
@@ -256,30 +269,57 @@ async function extractPdfTextWithGeminiFallback(buf: Buffer): Promise<string> {
 }
 
 export async function POST(req: NextRequest) {
+  let uploadIdToCleanup: string | null = null;
   try {
-    const formData = await req.formData();
-    const uploaded = formData.get('file');
+    const contentType = req.headers.get('content-type') || '';
+    let fileName = '';
+    let buf: Buffer;
 
-    if (!uploaded || !(uploaded instanceof File)) {
-      return NextResponse.json(
-        { success: false, error: 'No file provided.' },
-        { status: 400 }
-      );
+    if (contentType.includes('application/json')) {
+      const body = await req.json().catch(() => null);
+      const uploadId = typeof body?.uploadId === 'string' ? body.uploadId.trim() : '';
+      if (!uploadId) {
+        return NextResponse.json(
+          { success: false, error: 'Missing uploadId for agent file parsing.' },
+          { status: 400 }
+        );
+      }
+      uploadIdToCleanup = uploadId;
+      const session = await resolveLocalUploadSession(uploadId);
+      if (!session) {
+        return NextResponse.json(
+          { success: false, error: 'Uploaded file session not found or expired.' },
+          { status: 404 }
+        );
+      }
+      fileName = session.fileName;
+      buf = await fs.readFile(session.filePath);
+    } else {
+      const formData = await req.formData();
+      const uploaded = formData.get('file');
+
+      if (!uploaded || !(uploaded instanceof File)) {
+        return NextResponse.json(
+          { success: false, error: 'No file provided.' },
+          { status: 400 }
+        );
+      }
+      fileName = uploaded.name;
+      const arrayBuf = await uploaded.arrayBuffer();
+      buf = Buffer.from(arrayBuf);
     }
 
-    const ext = getFileExtension(uploaded.name);
+    const ext = getFileExtension(fileName);
     if (!ALLOWED_EXTENSIONS.has(ext)) {
       return NextResponse.json(
         {
           success: false,
-          error: `Unsupported file type "${ext || uploaded.name}". Inside agent.md, only .txt, .md, .docx, .pdf, or .html files are allowed.`,
+          error: `Unsupported file type "${ext || fileName}". Inside agent.md, only .txt, .md, .docx, .pdf, or .html files are allowed.`,
         },
         { status: 400 }
       );
     }
 
-    const arrayBuf = await uploaded.arrayBuffer();
-    const buf = Buffer.from(arrayBuf);
     let extractedText = '';
 
     if (ext === '.txt' || ext === '.md') {
@@ -304,12 +344,16 @@ export async function POST(req: NextRequest) {
 
     return NextResponse.json({
       success: true,
-      fileName: uploaded.name,
+      fileName,
       extension: ext,
       content: extractedText,
     });
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : 'Failed to parse agent file.';
     return NextResponse.json({ success: false, error: message }, { status: 500 });
+  } finally {
+    if (uploadIdToCleanup) {
+      await cleanupLocalUploadSession(uploadIdToCleanup);
+    }
   }
 }
